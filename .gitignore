@@ -1,0 +1,29 @@
+# Secrets & Protected Data (YELLOW Security Guardrails)
+.env
+data/test_protected/
+
+# Local Agent / Personal Notes
+GEMINI.local.md
+GEMINI.md
+GEMINI/
+discovery/
+SPEC.md
+
+# Reference Cloned Repos (avoid nested git repos / bloat)
+_ref_air_writing/
+
+# Python / Virtual Environments / Caches
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ipynb_checkpoints/
+
+# OS / IDE Junk
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
