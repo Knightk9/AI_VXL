@@ -1,0 +1,44 @@
+# Experiment Log & Root-Cause Audit
+
+## Target Acceptance Criteria (`test_manifest.json`)
+
+| Component | Metric | Target |
+| :--- | :--- | :--- |
+| **SCRFD** | AP@50 | `>= 0.90` |
+| **SCRFD** | Overall Mean NME | `< 0.05` |
+| **SCRFD** | PCK@0.08 | `>= 90.0%` |
+| **EdgeFace (Pipeline)** | Open-Set FPIR | `<= 2.0%` |
+| **EdgeFace (Pipeline)** | Open-Set FNIR | `<= 10.0%` |
+| **EdgeFace (Pipeline)** | Closed-Set Rank-1 | `>= 95.0%` |
+| **EdgeFace (Pipeline)** | 1:1 EER | `<= 3.0%` |
+| **RepGhostFAS (ISO)** | Worst-case APCER | `<= 5.0%` |
+| **RepGhostFAS (ISO)** | BPCER | `<= 5.0%` |
+| **RepGhostFAS (ISO)** | ACER | `<= 5.0%` |
+| **End-to-End Cascade** | Enrolled TAR | `>= 90.0%` |
+| **End-to-End Cascade** | Impostor Rejection Rate | `>= 98.0%` |
+| **End-to-End Cascade** | Spoof Rejection Rate | `>= 95.0%` |
+
+---
+
+## Initial Audit Findings (`exp00_initial_audit`)
+
+Six root-cause bugs explained why `test_baseline_report.md` and `test_after_finetune_report.md` were identical and failed multiple targets:
+
+1. **`main.py` `RepGhostFAS` never loaded `.pth` weights**: `RepGhostFAS(nn.Module)` omitted `super().__init__()`, causing `AttributeError` when assigning `self.torch_model`, which was silently swallowed and fell back to `MiniFASNetV2.onnx`.
+2. **100 Identity Collisions in `edgeface_pub`**: `rmfd_masked` was ingested with `--id-offset 100` instead of `1000`, colliding `pub0100..pub0199` across clean and masked identities and inflating LFW 1:1 EER to `25.80%` (val) / `11.93%` (test).
+3. **Broken Local Split (`p01` / `p02`)**: `greedy_group_marginal_split` put `p02` in `train`, `0` local samples in `val` (`enrolled_gallery: {}`), and `p01` in `test`. Threshold calibration collapsed (`similarity_thresh = 0.20`, `val TAR = 0.00%`), and `RepGhostFAS` learned a room-brightness shortcut (when `.pth` is actually loaded, 98/98 `p01` dark reals are classified as spoof, `61.85%` BPCER).
+4. **Tight-Cropped `celeba_spoof` (`fas_pub`)**: `nguyenkhoa/celeba-spoof-for-face-antispoofing-test` contains ~134x194 tight crops (~97%x94% bbox coverage), giving `0.0%` SCRFD recall on `fas_pub` and collapsing the `2.7x` FAS context crop to `1.0x`.
+5. **Weak `buffalo_s` (`det_500m.onnx`) + Backlight Misses**: `buffalo_s` had `Mean NME = 0.1075` on `p01` and `16.7%` recall on `light:back`. Upgrading to `SCRFD_2.5G_KPS` (`det_2.5g.onnx`) + adaptive lowlight LAB CLAHE/Gamma fallback resolves this.
+6. **Calibration & Sampling Defects**: `benchmark_pipeline.py` `_calibrate_open_set_threshold` ignored `target_fpir` and minimized `|fpir - fnir|`; `train_repghostfas.py` did not balance `(source, person_id, is_real, spoof_type)`; `torch.onnx.export` emitted `.onnx.data` external sidecars.
+
+---
+
+## Experiment Results Summary
+
+| Exp ID | Description | SCRFD AP@50 | SCRFD NME | SCRFD PCK@0.08 | EF FPIR | EF FNIR | EF Rank-1 | EF 1:1 EER | FAS Max APCER | FAS BPCER | FAS ACER | E2E TAR | E2E Imp Rej | E2E Spoof Rej |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `exp00` | Initial audit (broken data/splits/FAS bug) | 0.7176 | 0.0605 | 83.2% | 0.43% | 13.21% | 100.00% | 13.24% | 50.00% | 11.35% | 30.68% | 80.00% | 99.67% | 96.55% |
+| `exp01` | Clean data/splits baseline (`det_500m` + pretrained EF + `MiniFASNetV2`) | TBD | TBD | TBD | TBD | TBD | TBD | TBD | TBD | TBD | TBD | TBD | TBD | TBD |
+| `exp02` | Zero-train upgrades (`det_2.5g` + lowlight fallback + ROI CLAHE + Flip-TTA) | TBD | TBD | TBD | TBD | TBD | TBD | TBD | TBD | TBD | TBD | TBD | TBD | TBD |
+| `exp03` | Fine-tuned RepGhostFAS (`repghostfas_finetuned.onnx`) | TBD | TBD | TBD | TBD | TBD | TBD | TBD | TBD | TBD | TBD | TBD | TBD | TBD |
+| `exp04` | Fine-tuned EdgeFace (`edgeface_finetuned.onnx`) | TBD | TBD | TBD | TBD | TBD | TBD | TBD | TBD | TBD | TBD | TBD | TBD | TBD |

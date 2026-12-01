@@ -1,0 +1,35 @@
+# Secrets & tokens
+huggingFace_token.txt
+
+# Virtual environment & caches
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+
+# Archives & temporary files
+*.zip
+*.zip.tmp
+*.tar.gz
+
+# Cloned repos & raw/intermediate datasets
+EdgeFace/
+RepoGhostFAS/
+SCRFD/
+collected_data/
+dataset/
+dataset_root/01_local_quarantine/
+dataset_root/02_public_raw/
+dataset_root/03_public_converted/
+
+# Model weights & runtime enrollment artifacts (keep calibrated_thresholds*.json)
+weights/*.pth
+weights/*.onnx
+weights/*.onnx.data
+weights/*.npz
+weights/*.jpg
+weights/*.png
+
+# OS / Screenshot clutter
+Screenshot*.png
