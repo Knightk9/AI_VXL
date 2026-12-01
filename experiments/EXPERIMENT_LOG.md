@@ -38,7 +38,9 @@ Six root-cause bugs explained why `test_baseline_report.md` and `test_after_fine
 | Exp ID | Description | SCRFD AP@50 | SCRFD NME | SCRFD PCK@0.08 | EF FPIR | EF FNIR | EF Rank-1 | EF 1:1 EER | FAS Max APCER | FAS BPCER | FAS ACER | E2E TAR | E2E Imp Rej | E2E Spoof Rej |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | `exp00` | Initial audit (broken data/splits/FAS bug) | 0.7176 | 0.0605 | 83.2% | 0.43% | 13.21% | 100.00% | 13.24% | 50.00% | 11.35% | 30.68% | 80.00% | 99.67% | 96.55% |
-| `exp01` | Clean data/splits baseline (`det_500m` + pretrained EF + `MiniFASNetV2`) | TBD | TBD | TBD | TBD | TBD | TBD | TBD | TBD | TBD | TBD | TBD | TBD | TBD |
-| `exp02` | Zero-train upgrades (`det_2.5g` + lowlight fallback + ROI CLAHE + Flip-TTA) | TBD | TBD | TBD | TBD | TBD | TBD | TBD | TBD | TBD | TBD | TBD | TBD | TBD |
+| `exp01` | Clean data/splits baseline (`det_500m` + pretrained EF + `MiniFASNetV2`) | 0.9599 | 0.0468 | 88.5% | 1.73% | 7.69% | 98.46% | 7.47% | 72.50% | 10.22% | 41.36% | 90.91% | 98.85% | 99.26% |
+| `exp02a` | `det_2.5g` + lowlight fallback + ROI CLAHE + Flip-TTA | 0.9673 | 0.0352 | 94.0% | 1.44% | 9.23% | 98.46% | 7.24% | 72.50% | 10.22% | 41.36% | 89.39% | 98.85% | 99.26% |
+| `exp02b` | Ablation: `det_2.5g` + lowlight fallback + SynthMask (regressed FPIR!) | 0.9673 | 0.0352 | 94.0% | 5.19% | 4.62% | 98.46% | 5.91% | 72.50% | 10.22% | 41.36% | 93.94% | 95.40% | 97.78% |
+| `exp02c` | **Locked zero-train**: `det_2.5g` + lowlight fallback (no CLAHE/FlipTTA/SynthMask) + clean `fas_pub` EER isolation | 0.9673 | 0.0352 | 94.0% | 1.44% | 4.62% | 100.00% | 5.91% | 72.50% | 10.22% | 41.36% | 93.94% | 98.85% | 99.26% |
 | `exp03` | Fine-tuned RepGhostFAS (`repghostfas_finetuned.onnx`) | TBD | TBD | TBD | TBD | TBD | TBD | TBD | TBD | TBD | TBD | TBD | TBD | TBD |
 | `exp04` | Fine-tuned EdgeFace (`edgeface_finetuned.onnx`) | TBD | TBD | TBD | TBD | TBD | TBD | TBD | TBD | TBD | TBD | TBD | TBD | TBD |

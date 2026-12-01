@@ -394,6 +394,9 @@ class PipelineBenchmarkSuite:
         n = len(recs)
         for i in range(n):
             for j in range(i + 1, n):
+                # Skip fas_pub-vs-fas_pub pairs because CelebA-Spoof images carry synthetic per-image IDs (`fasXXXX`)
+                if recs[i].get("source") == "fas_pub" and recs[j].get("source") == "fas_pub":
+                    continue
                 s = float(np.dot(recs[i]["emb"], recs[j]["emb"]))
                 if recs[i]["person_id"] == recs[j]["person_id"]:
                     gen_sims.append(s)
@@ -675,9 +678,12 @@ def main():
     parser.add_argument("--edgeface-onnx", type=str, default=None, help="Optional custom fine-tuned EdgeFace ONNX path")
     parser.add_argument("--repghostfas-ckpt", type=str, default=None, help="Optional custom fine-tuned RepGhostFAS (.pth or .onnx) path")
     parser.add_argument("--no-lowlight-fallback", action="store_true", help="Disable adaptive low-light SCRFD fallback")
+    parser.add_argument("--roi-enhance", action="store_true", help="Enable adaptive CLAHE/Gamma on dark aligned crops")
     parser.add_argument("--no-roi-enhance", action="store_true", help="Disable adaptive CLAHE/Gamma on dark aligned crops")
+    parser.add_argument("--flip-tta", action="store_true", help="Enable horizontal-flip TTA for EdgeFace")
     parser.add_argument("--no-flip-tta", action="store_true", help="Disable horizontal-flip TTA for EdgeFace")
     parser.add_argument("--synth-mask-template", action="store_true", help="Enable synthetic masked gallery template")
+    parser.add_argument("--no-synth-mask-template", action="store_true", help="Disable synthetic masked gallery template")
     parser.add_argument("--target-fpir", type=float, default=0.01, help="Target open-set FPIR ceiling for calibration (default: 0.01)")
     parser.add_argument("--save-json", type=str, default=None, help="Optional path to save full JSON metrics")
     parser.add_argument("--report", type=str, default="benchmark_report.md", help="Output Markdown report path")
@@ -688,9 +694,9 @@ def main():
 
     cfg = PipelineConfig(
         enable_lowlight_fallback=not args.no_lowlight_fallback,
-        enable_roi_enhance=not args.no_roi_enhance,
-        enable_flip_tta=not args.no_flip_tta,
-        enable_synth_mask_template=args.synth_mask_template,
+        enable_roi_enhance=args.roi_enhance and (not args.no_roi_enhance),
+        enable_flip_tta=args.flip_tta and (not args.no_flip_tta),
+        enable_synth_mask_template=args.synth_mask_template and (not args.no_synth_mask_template),
     )
     if args.load_thresholds and os.path.exists(args.load_thresholds):
         with open(args.load_thresholds, "r", encoding="utf-8") as f:

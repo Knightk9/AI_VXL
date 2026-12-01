@@ -795,9 +795,11 @@ def cmd_build_splits(
     assert not (ef_pid_sets["train"] & ef_pid_sets["test"]), "edgeface_pub PID leakage train/test!"
     assert not (ef_pid_sets["val"] & ef_pid_sets["test"]), "edgeface_pub PID leakage val/test!"
 
-    # 4A. Export `train_edgeface.json` (real faces only, with local oversampling weight)
+    # 4A. Export `train_edgeface.json` (real faces with true person IDs ONLY: local + edgeface_pub, excluding fas_pub)
     train_ef_items = []
     for r in train_all:
+        if r["source"] == "fas_pub":
+            continue
         rel_p = os.path.relpath(r["abs_path"], start=manifests_dir)
         weight = local_oversample_weight if r["source"] == "local" else 1.0
         for f in r["faces"]:

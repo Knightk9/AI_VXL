@@ -107,8 +107,8 @@ class PipelineConfig:
 
     # Zero-training / inference enhancement flags
     enable_lowlight_fallback: bool = True
-    enable_roi_enhance: bool = True
-    enable_flip_tta: bool = True
+    enable_roi_enhance: bool = False
+    enable_flip_tta: bool = False
     enable_synth_mask_template: bool = False
 
     # Asynchronous Slow-Task scheduling
