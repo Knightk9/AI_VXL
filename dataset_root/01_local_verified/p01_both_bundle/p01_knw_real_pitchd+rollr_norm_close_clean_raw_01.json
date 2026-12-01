@@ -1,0 +1,86 @@
+{
+  "version": "5.4.1",
+  "flags": {},
+  "shapes": [
+    {
+      "label": "face_0:p01",
+      "points": [
+        [
+          559.5842895507812,
+          241.86541748046875
+        ],
+        [
+          752.173828125,
+          485.29644775390625
+        ]
+      ],
+      "group_id": 0,
+      "shape_type": "rectangle",
+      "flags": {}
+    },
+    {
+      "label": "leye_0",
+      "points": [
+        [
+          600.8131713867188,
+          350.72735595703125
+        ]
+      ],
+      "group_id": 0,
+      "shape_type": "point",
+      "flags": {}
+    },
+    {
+      "label": "reye_0",
+      "points": [
+        [
+          686.9097290039062,
+          330.0167236328125
+        ]
+      ],
+      "group_id": 0,
+      "shape_type": "point",
+      "flags": {}
+    },
+    {
+      "label": "nose_0",
+      "points": [
+        [
+          651.3405151367188,
+          405.8106994628906
+        ]
+      ],
+      "group_id": 0,
+      "shape_type": "point",
+      "flags": {}
+    },
+    {
+      "label": "lmouth_0",
+      "points": [
+        [
+          642.1663818359375,
+          447.3289794921875
+        ]
+      ],
+      "group_id": 0,
+      "shape_type": "point",
+      "flags": {}
+    },
+    {
+      "label": "rmouth_0",
+      "points": [
+        [
+          700.6214599609375,
+          429.82952880859375
+        ]
+      ],
+      "group_id": 0,
+      "shape_type": "point",
+      "flags": {}
+    }
+  ],
+  "imagePath": "p01_knw_real_pitchd+rollr_norm_close_clean_raw_01.jpg",
+  "imageData": null,
+  "imageHeight": 720,
+  "imageWidth": 1280
+}

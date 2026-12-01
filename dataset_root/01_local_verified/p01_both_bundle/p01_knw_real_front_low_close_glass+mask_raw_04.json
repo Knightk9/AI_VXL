@@ -1,0 +1,86 @@
+{
+  "version": "5.4.1",
+  "flags": {},
+  "shapes": [
+    {
+      "label": "face_0:p01",
+      "points": [
+        [
+          660.8944702148438,
+          207.9828338623047
+        ],
+        [
+          831.0256958007812,
+          443.32220458984375
+        ]
+      ],
+      "group_id": 0,
+      "shape_type": "rectangle",
+      "flags": {}
+    },
+    {
+      "label": "leye_0",
+      "points": [
+        [
+          695.2031860351562,
+          289.5352478027344
+        ]
+      ],
+      "group_id": 0,
+      "shape_type": "point",
+      "flags": {}
+    },
+    {
+      "label": "reye_0",
+      "points": [
+        [
+          773.5838012695312,
+          293.1444396972656
+        ]
+      ],
+      "group_id": 0,
+      "shape_type": "point",
+      "flags": {}
+    },
+    {
+      "label": "nose_0",
+      "points": [
+        [
+          721.9608764648438,
+          341.30255126953125
+        ]
+      ],
+      "group_id": 0,
+      "shape_type": "point",
+      "flags": {}
+    },
+    {
+      "label": "lmouth_0",
+      "points": [
+        [
+          698.1117553710938,
+          378.23040771484375
+        ]
+      ],
+      "group_id": 0,
+      "shape_type": "point",
+      "flags": {}
+    },
+    {
+      "label": "rmouth_0",
+      "points": [
+        [
+          757.151123046875,
+          382.06396484375
+        ]
+      ],
+      "group_id": 0,
+      "shape_type": "point",
+      "flags": {}
+    }
+  ],
+  "imagePath": "p01_knw_real_front_low_close_glass+mask_raw_04.jpg",
+  "imageData": null,
+  "imageHeight": 720,
+  "imageWidth": 1280
+}

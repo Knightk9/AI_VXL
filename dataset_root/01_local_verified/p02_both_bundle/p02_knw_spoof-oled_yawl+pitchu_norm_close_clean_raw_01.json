@@ -1,0 +1,86 @@
+{
+  "version": "5.4.1",
+  "flags": {},
+  "shapes": [
+    {
+      "label": "face_0:p01",
+      "points": [
+        [
+          592.12,
+          260.09
+        ],
+        [
+          730.9,
+          432.03
+        ]
+      ],
+      "group_id": 0,
+      "shape_type": "rectangle",
+      "flags": {}
+    },
+    {
+      "label": "leye_0",
+      "points": [
+        [
+          629.63,
+          341.84
+        ]
+      ],
+      "group_id": 0,
+      "shape_type": "point",
+      "flags": {}
+    },
+    {
+      "label": "reye_0",
+      "points": [
+        [
+          688.83,
+          316.1
+        ]
+      ],
+      "group_id": 0,
+      "shape_type": "point",
+      "flags": {}
+    },
+    {
+      "label": "nose_0",
+      "points": [
+        [
+          673.26,
+          362.38
+        ]
+      ],
+      "group_id": 0,
+      "shape_type": "point",
+      "flags": {}
+    },
+    {
+      "label": "lmouth_0",
+      "points": [
+        [
+          659.04,
+          404.92
+        ]
+      ],
+      "group_id": 0,
+      "shape_type": "point",
+      "flags": {}
+    },
+    {
+      "label": "rmouth_0",
+      "points": [
+        [
+          703.76,
+          383.36
+        ]
+      ],
+      "group_id": 0,
+      "shape_type": "point",
+      "flags": {}
+    }
+  ],
+  "imagePath": "p02_knw_spoof-oled_yawl+pitchu_norm_close_clean_raw_01.png",
+  "imageData": null,
+  "imageHeight": 720,
+  "imageWidth": 1280
+}

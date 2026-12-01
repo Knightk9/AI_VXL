@@ -1,0 +1,86 @@
+{
+  "version": "5.4.1",
+  "flags": {},
+  "shapes": [
+    {
+      "label": "face_0:p01",
+      "points": [
+        [
+          694.0396728515625,
+          291.0439758300781
+        ],
+        [
+          809.55908203125,
+          458.97991943359375
+        ]
+      ],
+      "group_id": 0,
+      "shape_type": "rectangle",
+      "flags": {}
+    },
+    {
+      "label": "leye_0",
+      "points": [
+        [
+          717.83740234375,
+          346.533447265625
+        ]
+      ],
+      "group_id": 0,
+      "shape_type": "point",
+      "flags": {}
+    },
+    {
+      "label": "reye_0",
+      "points": [
+        [
+          775.739013671875,
+          348.5543212890625
+        ]
+      ],
+      "group_id": 0,
+      "shape_type": "point",
+      "flags": {}
+    },
+    {
+      "label": "nose_0",
+      "points": [
+        [
+          741.6663818359375,
+          388.07769775390625
+        ]
+      ],
+      "group_id": 0,
+      "shape_type": "point",
+      "flags": {}
+    },
+    {
+      "label": "lmouth_0",
+      "points": [
+        [
+          722.1151733398438,
+          417.1981201171875
+        ]
+      ],
+      "group_id": 0,
+      "shape_type": "point",
+      "flags": {}
+    },
+    {
+      "label": "rmouth_0",
+      "points": [
+        [
+          765.2725830078125,
+          419.332275390625
+        ]
+      ],
+      "group_id": 0,
+      "shape_type": "point",
+      "flags": {}
+    }
+  ],
+  "imagePath": "p01_knw_spoof-oled_front_norm_close_clean_raw_05.jpg",
+  "imageData": null,
+  "imageHeight": 720,
+  "imageWidth": 1280
+}

@@ -1,0 +1,86 @@
+{
+  "version": "5.4.1",
+  "flags": {},
+  "shapes": [
+    {
+      "label": "face_0:p01",
+      "points": [
+        [
+          595.67236328125,
+          173.3236083984375
+        ],
+        [
+          774.9440307617188,
+          412.83905029296875
+        ]
+      ],
+      "group_id": 0,
+      "shape_type": "rectangle",
+      "flags": {}
+    },
+    {
+      "label": "leye_0",
+      "points": [
+        [
+          617.4681396484375,
+          264.0885314941406
+        ]
+      ],
+      "group_id": 0,
+      "shape_type": "point",
+      "flags": {}
+    },
+    {
+      "label": "reye_0",
+      "points": [
+        [
+          693.836669921875,
+          255.91952514648438
+        ]
+      ],
+      "group_id": 0,
+      "shape_type": "point",
+      "flags": {}
+    },
+    {
+      "label": "nose_0",
+      "points": [
+        [
+          633.5626831054688,
+          298.2658386230469
+        ]
+      ],
+      "group_id": 0,
+      "shape_type": "point",
+      "flags": {}
+    },
+    {
+      "label": "lmouth_0",
+      "points": [
+        [
+          624.67626953125,
+          359.6351013183594
+        ]
+      ],
+      "group_id": 0,
+      "shape_type": "point",
+      "flags": {}
+    },
+    {
+      "label": "rmouth_0",
+      "points": [
+        [
+          681.0464477539062,
+          353.7022705078125
+        ]
+      ],
+      "group_id": 0,
+      "shape_type": "point",
+      "flags": {}
+    }
+  ],
+  "imagePath": "p01_knw_real_yawr_norm_close_clean_raw_02.jpg",
+  "imageData": null,
+  "imageHeight": 720,
+  "imageWidth": 1280
+}

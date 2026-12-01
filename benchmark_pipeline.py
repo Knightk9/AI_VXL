@@ -134,7 +134,7 @@ class PipelineBenchmarkSuite:
                 raise FileNotFoundError(f"Gallery image not found for '{pid}': {img_path}")
             lms = np.asarray(ginfo["landmarks"], dtype=np.float32)
             aligned = self.aligner.align(img, lms)
-            gallery_db[pid] = self.recognizer.extract_embedding(aligned)
+            gallery_db[pid] = self.recognizer.build_enrollment_template(aligned)
         return gallery_db
 
     def evaluate_scrfd(
@@ -147,6 +147,9 @@ class PipelineBenchmarkSuite:
         slice_stats: Dict[str, Dict[str, float]] = defaultdict(
             lambda: {"gt": 0, "tp": 0, "fp": 0, "nme_sum": 0.0, "pck_sum": 0.0, "matched": 0}
         )
+        src_stats: Dict[str, Dict[str, float]] = defaultdict(
+            lambda: {"gt": 0, "tp": 0, "nme_sum": 0.0, "pck_sum": 0.0, "matched": 0}
+        )
         latencies_ms: List[float] = []
 
         for sample in manifest["samples"]:
@@ -155,6 +158,7 @@ class PipelineBenchmarkSuite:
             if img is None:
                 continue
 
+            src = sample.get("source", "unknown")
             gt_faces = sample["faces"]
             cond = sample["conditions"]
             occlusions = cond.get("occlusion", ["clean"])
@@ -215,6 +219,13 @@ class PipelineBenchmarkSuite:
                 st["nme_sum"] += sum(nme_vals)
                 st["pck_sum"] += sum(pck_vals)
 
+            ss = src_stats[src]
+            ss["gt"] += len(gt_faces)
+            ss["tp"] += tp_count
+            ss["matched"] += len(nme_vals)
+            ss["nme_sum"] += sum(nme_vals)
+            ss["pck_sum"] += sum(pck_vals)
+
         ap50 = compute_average_precision(all_scores, all_tp, total_gt_faces)
         breakdown = {}
         for tag, st in sorted(slice_stats.items()):
@@ -230,6 +241,12 @@ class PipelineBenchmarkSuite:
                 "pck_at_0.08": round(mean_pck, 4),
             }
 
+        for src, ss in sorted(src_stats.items()):
+            rec = ss["tp"] / max(1.0, ss["gt"]) * 100.0
+            nme = ss["nme_sum"] / max(1.0, ss["matched"])
+            pck = ss["pck_sum"] / max(1.0, ss["matched"]) * 100.0
+            print(f"    [SCRFD {src}] gt={int(ss['gt'])}, recall={rec:.1f}%, mean_nme={nme:.4f}, pck@0.08={pck:.1f}%")
+
         return {
             "ap50": round(ap50, 4),
             "det_thresh": det_thresh,
@@ -244,6 +261,7 @@ class PipelineBenchmarkSuite:
         gallery_db: Dict[str, np.ndarray],
         sim_thresh: float = 0.42,
         calibrate: bool = False,
+        target_fpir: float = 0.01,
     ) -> Dict[str, Any]:
         records = {"oracle": [], "pipeline": []}
         latencies_ms: List[float] = []
@@ -255,6 +273,7 @@ class PipelineBenchmarkSuite:
                 continue
 
             cond = sample["conditions"]
+            src = sample.get("source", "unknown")
             preds = self.detector.detect(img, min_score=0.30)
 
             for gf in sample["faces"]:
@@ -275,6 +294,7 @@ class PipelineBenchmarkSuite:
                     "max_sim": best_sim,
                     "emb": oracle_emb,
                     "conditions": cond,
+                    "source": src,
                 })
 
                 best_p = None
@@ -295,10 +315,19 @@ class PipelineBenchmarkSuite:
                         "max_sim": p_sim,
                         "emb": pipe_emb,
                         "conditions": cond,
+                        "source": src,
                     })
 
         if calibrate and records["pipeline"]:
-            sim_thresh = self._calibrate_open_set_threshold(records["pipeline"], target_fpir=0.01)
+            sim_thresh = self._calibrate_open_set_threshold(records["pipeline"], target_fpir=target_fpir)
+
+        for src in sorted({r["source"] for r in records["pipeline"]}):
+            sub = [r for r in records["pipeline"] if r["source"] == src]
+            enr = [r for r in sub if r["is_enrolled"]]
+            imp = [r for r in sub if not r["is_enrolled"]]
+            fnir = sum(1 for r in enr if r["max_sim"] < sim_thresh or r["pred_id"] != r["person_id"]) / max(1, len(enr)) if enr else 0.0
+            fpir = sum(1 for r in imp if r["max_sim"] >= sim_thresh) / max(1, len(imp)) if imp else 0.0
+            print(f"    [EdgeFace {src}] enr={len(enr)} (FNIR={fnir*100:.2f}%), imp={len(imp)} (FPIR={fpir*100:.2f}%) @ tau={sim_thresh:.3f}")
 
         return {
             "similarity_thresh": round(sim_thresh, 4),
@@ -311,7 +340,7 @@ class PipelineBenchmarkSuite:
     def _match_gallery(emb: np.ndarray, gallery_db: Dict[str, np.ndarray]) -> Tuple[str, float]:
         best_id, best_sim = "Unknown", -1.0
         for pid, ref_emb in gallery_db.items():
-            sim = float(np.dot(emb, ref_emb))
+            sim = EdgeFaceONNX.compute_template_similarity(emb, ref_emb)
             if sim > best_sim:
                 best_sim = sim
                 best_id = pid
@@ -319,23 +348,32 @@ class PipelineBenchmarkSuite:
 
     @staticmethod
     def _calibrate_open_set_threshold(recs: List[Dict[str, Any]], target_fpir: float = 0.01) -> float:
-        impostor_sims = sorted([r["max_sim"] for r in recs if not r["is_enrolled"]], reverse=True)
-        if not impostor_sims:
+        impostors = [r for r in recs if not r["is_enrolled"]]
+        enrolled = [r for r in recs if r["is_enrolled"]]
+        if not impostors or not enrolled:
             return 0.42
-        best_tau = 0.42
-        min_gap = 999.0
-        for tau in np.linspace(0.20, 0.80, 121):
-            impostors = [r for r in recs if not r["is_enrolled"]]
-            enrolled = [r for r in recs if r["is_enrolled"]]
-            fpir = sum(1 for r in impostors if r["max_sim"] >= tau) / max(1, len(impostors))
+
+        grid = np.linspace(0.15, 0.85, 141)
+        stats = []
+        for tau in grid:
+            fpir = sum(1 for r in impostors if r["max_sim"] >= tau) / len(impostors)
             fnir = sum(
                 1 for r in enrolled if (r["max_sim"] < tau or r["pred_id"] != r["person_id"])
-            ) / max(1, len(enrolled))
-            gap = abs(fpir - fnir)
-            if gap < min_gap:
-                min_gap = gap
-                best_tau = float(tau)
-        return best_tau
+            ) / len(enrolled)
+            stats.append((float(tau), fpir, fnir))
+
+        feasible = [st for st in stats if st[1] <= target_fpir]
+        if feasible:
+            min_fnir = min(st[2] for st in feasible)
+            tied = [st for st in feasible if st[2] <= min_fnir + 1e-9]
+            return float(tied[len(tied) // 2][0])
+
+        # Fallback if target_fpir cannot be met: pick min FPIR, breaking ties by min FNIR
+        min_fpir = min(st[1] for st in stats)
+        tied_fpir = [st for st in stats if st[1] <= min_fpir + 1e-9]
+        min_fnir = min(st[2] for st in tied_fpir)
+        best = [st for st in tied_fpir if st[2] <= min_fnir + 1e-9]
+        return float(best[0][0])
 
     @staticmethod
     def _compute_recognition_metrics(recs: List[Dict[str, Any]], tau: float) -> Dict[str, Any]:
@@ -396,12 +434,14 @@ class PipelineBenchmarkSuite:
     ) -> Dict[str, Any]:
         real_scores: List[float] = []
         spoof_scores_by_pai: Dict[str, List[float]] = defaultdict(list)
+        by_source: Dict[str, Dict[str, List[float]]] = defaultdict(lambda: {"real": [], "spoof": []})
         latencies_ms: List[float] = []
 
         for sample in manifest["samples"]:
             if not sample["conditions"].get("use_for_fas", True):
                 continue
 
+            src = sample.get("source", "unknown")
             img_path = self._resolve_path(manifest_path, sample["file_path"])
             img = cv2.imread(img_path)
             if img is None:
@@ -415,24 +455,27 @@ class PipelineBenchmarkSuite:
 
                 if gf["is_real"]:
                     real_scores.append(score)
+                    by_source[src]["real"].append(score)
                 else:
                     pai = gf.get("spoof_type", "unknown")
                     spoof_scores_by_pai[pai].append(score)
+                    by_source[src]["spoof"].append(score)
 
         if calibrate and real_scores and spoof_scores_by_pai:
-            best_theta = liveness_thresh
-            best_acer = 999.0
-            for theta in np.linspace(0.10, 0.90, 161):
+            candidates = []
+            for theta in np.linspace(0.05, 0.95, 181):
                 bpcer = sum(1 for s in real_scores if s < theta) / len(real_scores)
                 apcer = max(
                     sum(1 for s in scores if s >= theta) / max(1, len(scores))
                     for scores in spoof_scores_by_pai.values()
                 )
                 acer = 0.5 * (apcer + bpcer)
-                if acer < best_acer:
-                    best_acer = acer
-                    best_theta = float(theta)
-            liveness_thresh = best_theta
+                candidates.append((float(theta), acer, apcer, bpcer))
+            min_acer = min(c[1] for c in candidates)
+            near_opt = [c for c in candidates if c[1] <= min_acer + 1e-9]
+            min_apcer = min(c[2] for c in near_opt)
+            best_tied = [c for c in near_opt if c[2] <= min_apcer + 1e-9]
+            liveness_thresh = float(best_tied[len(best_tied) // 2][0])
 
         bpcer = sum(1 for s in real_scores if s < liveness_thresh) / max(1, len(real_scores))
         apcer_per_pai = {
@@ -441,6 +484,11 @@ class PipelineBenchmarkSuite:
         }
         max_apcer = max(apcer_per_pai.values()) if apcer_per_pai else 0.0
         acer = 0.5 * (max_apcer + bpcer)
+
+        for src, d in sorted(by_source.items()):
+            s_bpcer = sum(1 for s in d["real"] if s < liveness_thresh) / max(1, len(d["real"])) * 100.0 if d["real"] else 0.0
+            s_apcer = sum(1 for s in d["spoof"] if s >= liveness_thresh) / max(1, len(d["spoof"])) * 100.0 if d["spoof"] else 0.0
+            print(f"    [FAS {src}] real={len(d['real'])} (BPCER={s_bpcer:.2f}%), spoof={len(d['spoof'])} (APCER={s_apcer:.2f}%) @ th={liveness_thresh:.3f}")
 
         return {
             "liveness_thresh": round(liveness_thresh, 4),
@@ -625,14 +673,25 @@ def main():
     parser.add_argument("--load-thresholds", type=str, default=None, help="Path to load calibrated thresholds JSON")
     parser.add_argument("--scrfd-onnx", type=str, default=None, help="Optional custom SCRFD ONNX model path")
     parser.add_argument("--edgeface-onnx", type=str, default=None, help="Optional custom fine-tuned EdgeFace ONNX path")
-    parser.add_argument("--repghostfas-ckpt", type=str, default=None, help="Optional custom fine-tuned RepGhostFAS .pth path")
+    parser.add_argument("--repghostfas-ckpt", type=str, default=None, help="Optional custom fine-tuned RepGhostFAS (.pth or .onnx) path")
+    parser.add_argument("--no-lowlight-fallback", action="store_true", help="Disable adaptive low-light SCRFD fallback")
+    parser.add_argument("--no-roi-enhance", action="store_true", help="Disable adaptive CLAHE/Gamma on dark aligned crops")
+    parser.add_argument("--no-flip-tta", action="store_true", help="Disable horizontal-flip TTA for EdgeFace")
+    parser.add_argument("--synth-mask-template", action="store_true", help="Enable synthetic masked gallery template")
+    parser.add_argument("--target-fpir", type=float, default=0.01, help="Target open-set FPIR ceiling for calibration (default: 0.01)")
+    parser.add_argument("--save-json", type=str, default=None, help="Optional path to save full JSON metrics")
     parser.add_argument("--report", type=str, default="benchmark_report.md", help="Output Markdown report path")
     args = parser.parse_args()
 
     with open(args.manifest, "r", encoding="utf-8") as f:
         manifest = json.load(f)
 
-    cfg = PipelineConfig()
+    cfg = PipelineConfig(
+        enable_lowlight_fallback=not args.no_lowlight_fallback,
+        enable_roi_enhance=not args.no_roi_enhance,
+        enable_flip_tta=not args.no_flip_tta,
+        enable_synth_mask_template=args.synth_mask_template,
+    )
     if args.load_thresholds and os.path.exists(args.load_thresholds):
         with open(args.load_thresholds, "r", encoding="utf-8") as f:
             t_data = json.load(f)
@@ -655,7 +714,7 @@ def main():
 
     print("[2/4] Evaluating EdgeFace Recognition (Oracle vs. Pipeline Alignment)...")
     res_ef = suite.evaluate_edgeface(
-        manifest, args.manifest, gallery_db, sim_thresh=cfg.similarity_thresh, calibrate=calibrate
+        manifest, args.manifest, gallery_db, sim_thresh=cfg.similarity_thresh, calibrate=calibrate, target_fpir=args.target_fpir
     )
 
     print("[3/4] Evaluating RepGhostFAS Anti-Spoofing (ISO/IEC 30107-3)...")
@@ -690,6 +749,10 @@ def main():
         "repghostfas": res_fas,
         "end_to_end": res_e2e,
     }
+    if args.save_json:
+        os.makedirs(os.path.dirname(os.path.abspath(args.save_json)), exist_ok=True)
+        with open(args.save_json, "w", encoding="utf-8") as f:
+            json.dump(all_results, f, indent=2)
     write_markdown_report(all_results, args.report)
 
 

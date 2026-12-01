@@ -1,0 +1,98 @@
+{
+  "version": "7.9.1",
+  "flags": {},
+  "shapes": [
+    {
+      "label": "face_0:p01",
+      "points": [
+        [
+          540.11,
+          359.61
+        ],
+        [
+          710.37,
+          575.2
+        ]
+      ],
+      "group_id": 0,
+      "description": "",
+      "shape_type": "rectangle",
+      "flags": {},
+      "mask": null
+    },
+    {
+      "label": "leye_0",
+      "points": [
+        [
+          566.01,
+          432.01
+        ]
+      ],
+      "group_id": 0,
+      "description": "",
+      "shape_type": "point",
+      "flags": {},
+      "mask": null
+    },
+    {
+      "label": "reye_0",
+      "points": [
+        [
+          645.2310966169724,
+          425.3119782110092
+        ]
+      ],
+      "group_id": 0,
+      "description": "",
+      "shape_type": "point",
+      "flags": {},
+      "mask": null
+    },
+    {
+      "label": "nose_0",
+      "points": [
+        [
+          580.13,
+          466.35
+        ]
+      ],
+      "group_id": 0,
+      "description": "",
+      "shape_type": "point",
+      "flags": {},
+      "mask": null
+    },
+    {
+      "label": "lmouth_0",
+      "points": [
+        [
+          566.44,
+          517.51
+        ]
+      ],
+      "group_id": 0,
+      "description": "",
+      "shape_type": "point",
+      "flags": {},
+      "mask": null
+    },
+    {
+      "label": "rmouth_0",
+      "points": [
+        [
+          615.74,
+          519.88
+        ]
+      ],
+      "group_id": 0,
+      "description": "",
+      "shape_type": "point",
+      "flags": {},
+      "mask": null
+    }
+  ],
+  "imagePath": "p02_knw_real_yawl+pitchu_back_close_glass_raw_01.png",
+  "imageData": null,
+  "imageHeight": 720,
+  "imageWidth": 1280
+}

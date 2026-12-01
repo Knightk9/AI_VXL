@@ -1,0 +1,98 @@
+{
+  "version": "7.9.1",
+  "flags": {},
+  "shapes": [
+    {
+      "label": "face_0:p01",
+      "points": [
+        [
+          593.86,
+          329.56
+        ],
+        [
+          786.57,
+          587.89
+        ]
+      ],
+      "group_id": 0,
+      "description": "",
+      "shape_type": "rectangle",
+      "flags": {},
+      "mask": null
+    },
+    {
+      "label": "leye_0",
+      "points": [
+        [
+          677.5538417431193,
+          416.5822133027523
+        ]
+      ],
+      "group_id": 0,
+      "description": "",
+      "shape_type": "point",
+      "flags": {},
+      "mask": null
+    },
+    {
+      "label": "reye_0",
+      "points": [
+        [
+          762.34,
+          422.68
+        ]
+      ],
+      "group_id": 0,
+      "description": "",
+      "shape_type": "point",
+      "flags": {},
+      "mask": null
+    },
+    {
+      "label": "nose_0",
+      "points": [
+        [
+          741.95,
+          465.26
+        ]
+      ],
+      "group_id": 0,
+      "description": "",
+      "shape_type": "point",
+      "flags": {},
+      "mask": null
+    },
+    {
+      "label": "lmouth_0",
+      "points": [
+        [
+          705.53,
+          514.05
+        ]
+      ],
+      "group_id": 0,
+      "description": "",
+      "shape_type": "point",
+      "flags": {},
+      "mask": null
+    },
+    {
+      "label": "rmouth_0",
+      "points": [
+        [
+          755.89,
+          517.1
+        ]
+      ],
+      "group_id": 0,
+      "description": "",
+      "shape_type": "point",
+      "flags": {},
+      "mask": null
+    }
+  ],
+  "imagePath": "p02_knw_real_yawr_back_far_mask_raw_01.png",
+  "imageData": null,
+  "imageHeight": 720,
+  "imageWidth": 1280
+}

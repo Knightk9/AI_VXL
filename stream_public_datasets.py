@@ -33,8 +33,10 @@ Usage:
 
 import os
 import re
+import io
 import sys
 import json
+import hashlib
 import random
 import shutil
 import tarfile
@@ -48,10 +50,17 @@ import numpy as np
 from PIL import Image
 
 try:
-    from datasets import load_dataset
-    DATASETS_AVAILABLE = True
+    from huggingface_hub import HfApi, HfFileSystem
+    import pyarrow.parquet as pq
+    HF_PARQUET_AVAILABLE = True
 except ImportError:
-    DATASETS_AVAILABLE = False
+    HF_PARQUET_AVAILABLE = False
+
+if not os.environ.get("HF_TOKEN") and os.path.exists("huggingFace_token.txt"):
+    with open("huggingFace_token.txt", "r", encoding="utf-8") as _tf:
+        _tok = _tf.read().strip()
+        if _tok:
+            os.environ["HF_TOKEN"] = _tok
 
 
 # Official LFW tarball mirror used by scikit-learn (1 single HTTP download, zero rate limit)
@@ -239,117 +248,155 @@ def download_lfw_and_masked(
 # 2. SET 3: CELEBA-SPOOF VIA PARQUET STREAMING (1-2 HTTP REQUESTS, ZERO 429!)
 # ==============================================================================
 
-def _extract_pil_image(row: Dict[str, Any]) -> Optional[Image.Image]:
-    for key in ("cropped_image", "image", "img", "face", "photo"):
-        val = row.get(key)
-        if isinstance(val, Image.Image):
-            return val.convert("RGB")
-    for val in row.values():
-        if isinstance(val, Image.Image):
-            return val.convert("RGB")
-    return None
-
-
-def _parse_fas_live_label(row: Dict[str, Any], class_names: Optional[list] = None) -> Tuple[Optional[bool], str]:
-    for str_col in ("labelNames", "label_name", "spoof_type", "class_name"):
-        if str_col in row and row[str_col] is not None:
-            raw_txt = str(row[str_col]).strip()
-            low = raw_txt.lower()
-            if "live" in low or "real" in low or "bonafide" in low:
-                return True, raw_txt
-            if "spoof" in low or "fake" in low or "attack" in low or "print" in low or "replay" in low:
-                return False, raw_txt
-
-    for int_col in ("labels", "label"):
-        if int_col in row and row[int_col] is not None:
-            val = int(row[int_col])
-            if class_names and 0 <= val < len(class_names):
-                cname = str(class_names[val])
-                return ("live" in cname.lower() or "real" in cname.lower()), cname
-            return (val == 0), ("live" if val == 0 else "spoof")
-
-    return None, "unknown"
-
-
-def download_celeba_spoof_parquet(
+def download_celeba_spoof_fullframe(
     root_dir: str,
-    max_real: int = 500,
-    max_spoof: int = 500,
-    hf_repo: str = "nguyenkhoa/celeba-spoof-for-face-antispoofing-test",
-    split: str = "test",
+    train_real: int = 400,
+    train_spoof: int = 400,
+    val_real: int = 80,
+    val_spoof: int = 80,
+    test_real: int = 120,
+    test_spoof: int = 120,
+    hf_repo: str = "Ar4ikov/celebA_spoof",
 ):
-    if not DATASETS_AVAILABLE:
-        raise ImportError("Please install datasets: pip install datasets")
+    """
+    Streams genuine full-frame CelebA-Spoof images (`Filepath`, `Bbox`, `Class`) directly
+    from `Ar4ikov/celebA_spoof` Parquet row groups via `HfFileSystem` + `pyarrow.parquet`,
+    keeping official identity-disjoint `train/`, `val/`, and `test/` splits while enforcing
+    `min(W, H) >= 160` and face bbox <= 78% of frame so 2.7x FAS context and SCRFD both work.
+    """
+    if not HF_PARQUET_AVAILABLE:
+        raise ImportError("Please install huggingface_hub and pyarrow: pip install huggingface_hub pyarrow")
 
     fas_root = os.path.join(root_dir, "02_public_raw", "celeba_spoof")
-    live_dir = os.path.join(fas_root, "live")
-    spoof_dir = os.path.join(fas_root, "spoof")
-    os.makedirs(live_dir, exist_ok=True)
-    os.makedirs(spoof_dir, exist_ok=True)
+    os.makedirs(fas_root, exist_ok=True)
 
-    print(f"\n[Set 3 - CelebA-Spoof] Streaming Parquet shards from '{hf_repo}' [{split}] (zero imagefolder 429)...")
-    ds = load_dataset(hf_repo, split=split, streaming=True)
+    token = os.environ.get("HF_TOKEN")
+    api = HfApi(token=token)
+    fs = HfFileSystem(token=token)
 
-    class_names = None
-    if hasattr(ds, "features") and ds.features:
-        for col in ("labels", "label"):
-            feat = ds.features.get(col)
-            if feat is not None and hasattr(feat, "names") and feat.names:
-                class_names = feat.names
-                break
+    print(f"\n[Set 3 - CelebA-Spoof Full-Frame] Listing Parquet shards in '{hf_repo}'...")
+    all_files = sorted(f for f in api.list_repo_files(hf_repo, repo_type="dataset") if f.endswith(".parquet"))
+    split_shards = {
+        "train": [f for f in all_files if "data/train-" in f],
+        "val": [f for f in all_files if "data/valid-" in f],
+        "test": [f for f in all_files if "data/test-" in f],
+    }
 
-    n_real, n_spoof = 0, 0
+    split_plan = [
+        ("train", train_real, train_spoof),
+        ("val", val_real, val_spoof),
+        ("test", test_real, test_spoof),
+    ]
+
     meta_records = []
+    totals = {}
 
-    for row_idx, row in enumerate(ds):
-        if n_real >= max_real and n_spoof >= max_spoof:
-            break
+    for split_name, max_r, max_s in split_plan:
+        live_dir = os.path.join(fas_root, split_name, "live")
+        spoof_dir = os.path.join(fas_root, split_name, "spoof")
+        os.makedirs(live_dir, exist_ok=True)
+        os.makedirs(spoof_dir, exist_ok=True)
 
-        is_live, raw_label_str = _parse_fas_live_label(row, class_names)
-        if is_live is None:
-            continue
-        if is_live and n_real >= max_real:
-            continue
-        if (not is_live) and n_spoof >= max_spoof:
-            continue
+        n_real, n_spoof = 0, 0
+        shards = split_shards[split_name]
+        print(f"  [CelebA-Spoof {split_name}] Target: {max_r} live + {max_s} spoof across {len(shards)} shard(s)...")
 
-        img = _extract_pil_image(row)
-        if img is None or min(img.size) < 64:
-            continue
+        for shard in shards:
+            if n_real >= max_r and n_spoof >= max_s:
+                break
+            hf_path = f"datasets/{hf_repo}/{shard}"
+            with fs.open(hf_path, "rb") as f:
+                pf = pq.ParquetFile(f)
+                for rg_idx in range(pf.metadata.num_row_groups):
+                    if n_real >= max_r and n_spoof >= max_s:
+                        break
+                    need_live = n_real < max_r
+                    need_spoof = n_spoof < max_s
 
-        if is_live:
-            n_real += 1
-            fn = f"real_{n_real:05d}.png"
-            rel_p = f"live/{fn}"
-            img.save(os.path.join(live_dir, fn))
-        else:
-            n_spoof += 1
-            fn = f"spoof_{n_spoof:05d}.png"
-            rel_p = f"spoof/{fn}"
-            img.save(os.path.join(spoof_dir, fn))
+                    # Read tiny metadata columns first so we never download image bytes unnecessarily
+                    rg_meta = pf.read_row_group(rg_idx, columns=["Class", "Bbox"])
+                    cls_list = rg_meta["Class"].to_pylist()
+                    bbox_list = rg_meta["Bbox"].to_pylist()
 
-        meta_records.append({
-            "rel_path": rel_p,
-            "source_row_idx": row_idx,
-            "is_real": is_live,
-            "raw_label": raw_label_str,
-            "width": img.size[0],
-            "height": img.size[1],
-        })
+                    want_indices = []
+                    for i, (cls_val, bbox) in enumerate(zip(cls_list, bbox_list)):
+                        c_low = str(cls_val).strip().lower()
+                        if c_low == "live" and not need_live:
+                            continue
+                        if c_low != "live" and not need_spoof:
+                            continue
+                        if not bbox or len(bbox) != 4:
+                            continue
+                        want_indices.append(i)
 
-        if (n_real + n_spoof) % 100 == 0:
-            print(f"  [CelebA-Spoof] Saved {n_real}/{max_real} live | {n_spoof}/{max_spoof} spoof...")
+                    if not want_indices:
+                        continue
+
+                    rg_full = pf.read_row_group(rg_idx, columns=["Filepath", "Bbox", "Class"])
+                    fp_list = rg_full["Filepath"].to_pylist()
+
+                    for i in want_indices:
+                        if n_real >= max_r and n_spoof >= max_s:
+                            break
+                        c_low = str(cls_list[i]).strip().lower()
+                        is_live = (c_low == "live")
+                        if is_live and n_real >= max_r:
+                            continue
+                        if (not is_live) and n_spoof >= max_s:
+                            continue
+
+                        item = fp_list[i]
+                        raw_bytes = item.get("bytes") if isinstance(item, dict) else None
+                        if not raw_bytes:
+                            continue
+                        try:
+                            with Image.open(io.BytesIO(raw_bytes)) as im:
+                                img = im.convert("RGB")
+                        except Exception:
+                            continue
+
+                        w, h = img.size
+                        if min(w, h) < 160:
+                            continue
+                        x1, y1, x2, y2 = bbox_list[i]
+                        bw, bh = float(x2 - x1), float(y2 - y1)
+                        if bw <= 20 or bh <= 20 or (bw / w) > 0.78 or (bh / h) > 0.78:
+                            continue
+
+                        if is_live:
+                            n_real += 1
+                            fn = f"real_{n_real:05d}.jpg"
+                            rel_p = f"{split_name}/live/{fn}"
+                            img.save(os.path.join(live_dir, fn), quality=95)
+                        else:
+                            n_spoof += 1
+                            fn = f"spoof_{n_spoof:05d}.jpg"
+                            rel_p = f"{split_name}/spoof/{fn}"
+                            img.save(os.path.join(spoof_dir, fn), quality=95)
+
+                        meta_records.append({
+                            "rel_path": rel_p,
+                            "split": split_name,
+                            "is_real": is_live,
+                            "class": c_low,
+                            "width": w,
+                            "height": h,
+                        })
+
+                    if (n_real + n_spoof) > 0:
+                        print(f"    [{split_name}] rg {rg_idx + 1}/{pf.metadata.num_row_groups}: {n_real}/{max_r} live | {n_spoof}/{max_s} spoof")
+
+        totals[split_name] = {"live": n_real, "spoof": n_spoof}
 
     with open(os.path.join(fas_root, "metadata.json"), "w", encoding="utf-8") as f:
         json.dump({
             "source": hf_repo,
-            "split": split,
-            "num_real": n_real,
-            "num_spoof": n_spoof,
+            "splits": totals,
+            "num_items": len(meta_records),
             "items": meta_records,
         }, f, indent=2)
 
-    print(f"[Set 3 - CelebA-Spoof] Done! Saved {n_real} live + {n_spoof} spoof images -> '{fas_root}'")
+    print(f"[Set 3 - CelebA-Spoof Full-Frame] Done! Totals: {totals} -> '{fas_root}'")
 
 
 # ==============================================================================
@@ -366,8 +413,8 @@ def main():
     parser.add_argument("--lfw-per-person", type=int, default=10, help="Max images per clean identity (default: 10)")
     parser.add_argument("--masked-people", type=int, default=100, help="Number of masked identities (default: 100)")
     parser.add_argument("--masked-per-person", type=int, default=6, help="Max images per masked identity (default: 6)")
-    parser.add_argument("--fas-real", type=int, default=500, help="Number of live CelebA-Spoof images (default: 500)")
-    parser.add_argument("--fas-spoof", type=int, default=500, help="Number of spoof CelebA-Spoof images (default: 500)")
+    parser.add_argument("--fas-real", type=int, default=400, help="Number of live train CelebA-Spoof images (default: 400)")
+    parser.add_argument("--fas-spoof", type=int, default=400, help="Number of spoof train CelebA-Spoof images (default: 400)")
     args = parser.parse_args()
 
     if args.only in ("all", "lfw"):
@@ -379,10 +426,14 @@ def main():
             masked_per_person=args.masked_per_person,
         )
     if args.only in ("all", "fas"):
-        download_celeba_spoof_parquet(
+        download_celeba_spoof_fullframe(
             args.root,
-            max_real=args.fas_real,
-            max_spoof=args.fas_spoof,
+            train_real=args.fas_real,
+            train_spoof=args.fas_spoof,
+            val_real=max(80, args.fas_real // 5),
+            val_spoof=max(80, args.fas_spoof // 5),
+            test_real=max(120, (args.fas_real * 3) // 10),
+            test_spoof=max(120, (args.fas_spoof * 3) // 10),
         )
 
     print("\n" + "=" * 76)

@@ -1,0 +1,98 @@
+{
+  "version": "7.9.1",
+  "flags": {},
+  "shapes": [
+    {
+      "label": "face_0:p01",
+      "points": [
+        [
+          599.7913208007812,
+          239.82247924804688
+        ],
+        [
+          749.27685546875,
+          421.6741943359375
+        ]
+      ],
+      "group_id": 0,
+      "description": "",
+      "shape_type": "rectangle",
+      "flags": {},
+      "mask": null
+    },
+    {
+      "label": "leye_0",
+      "points": [
+        [
+          638.0345615771932,
+          297.8844657687966
+        ]
+      ],
+      "group_id": 0,
+      "description": "",
+      "shape_type": "point",
+      "flags": {},
+      "mask": null
+    },
+    {
+      "label": "reye_0",
+      "points": [
+        [
+          716.3030193923811,
+          288.65168104259243
+        ]
+      ],
+      "group_id": 0,
+      "description": "",
+      "shape_type": "point",
+      "flags": {},
+      "mask": null
+    },
+    {
+      "label": "nose_0",
+      "points": [
+        [
+          686.6060914205848,
+          327.0422226092137
+        ]
+      ],
+      "group_id": 0,
+      "description": "",
+      "shape_type": "point",
+      "flags": {},
+      "mask": null
+    },
+    {
+      "label": "lmouth_0",
+      "points": [
+        [
+          653.0321655273438,
+          378.08453369140625
+        ]
+      ],
+      "group_id": 0,
+      "description": "",
+      "shape_type": "point",
+      "flags": {},
+      "mask": null
+    },
+    {
+      "label": "rmouth_0",
+      "points": [
+        [
+          716.796432635106,
+          352.99392756190866
+        ]
+      ],
+      "group_id": 0,
+      "description": "",
+      "shape_type": "point",
+      "flags": {},
+      "mask": null
+    }
+  ],
+  "imagePath": "p01_knw_real_front_back_close_glass_raw_01.jpg",
+  "imageData": null,
+  "imageHeight": 720,
+  "imageWidth": 1280
+}

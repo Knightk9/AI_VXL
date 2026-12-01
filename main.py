@@ -85,9 +85,9 @@ class PipelineConfig:
     target_fps: int = 30
 
     # SCRFD configuration
-    # InsightFace 'buffalo_s' / 'buffalo_sc' ships the official SCRFD_500M_KPS 5-landmark detector;
-    # you can also pass a local path to 'scrfd_2.5g_bnkps.onnx' via --scrfd-onnx.
-    scrfd_pack_name: str = "buffalo_s"
+    # InsightFace 'buffalo_m' ships the official SCRFD_2.5G_KPS (`det_2.5g.onnx`) detector;
+    # falls back to 'buffalo_s' if unavailable, or accepts a custom ONNX path via --scrfd-onnx.
+    scrfd_pack_name: str = "buffalo_m"
     det_size: Tuple[int, int] = (640, 640)
 
     # ByteTrack thresholds
@@ -104,6 +104,12 @@ class PipelineConfig:
     # Anti-Spoofing configuration
     liveness_thresh: float = 0.55
     fas_crop_scale: float = 2.7
+
+    # Zero-training / inference enhancement flags
+    enable_lowlight_fallback: bool = True
+    enable_roi_enhance: bool = True
+    enable_flip_tta: bool = True
+    enable_synth_mask_template: bool = False
 
     # Asynchronous Slow-Task scheduling
     reverify_interval_sec: float = 1.0  # Re-run EdgeFace + Anti-Spoofing every 1.0s per tracked face
@@ -182,27 +188,66 @@ class SCRFDDetector:
             )
         self.config = config
         providers = get_onnx_providers()
+        ctx_id = 0 if "CUDAExecutionProvider" in providers else -1
 
         if custom_onnx_path:
             if not os.path.exists(custom_onnx_path):
                 raise FileNotFoundError(f"Custom SCRFD ONNX file not found: {custom_onnx_path}")
             self.det_model = get_insightface_model(custom_onnx_path, providers=providers)
-            ctx_id = 0 if "CUDAExecutionProvider" in providers else -1
             self.det_model.prepare(ctx_id=ctx_id, input_size=config.det_size, det_thresh=config.track_low_thresh)
             print(f"[SCRFD] Loaded custom SCRFD_KPS ONNX model: {custom_onnx_path}")
+        elif os.path.exists(os.path.join(config.weights_dir, "scrfd_2.5g_bnkps.onnx")):
+            local_25g = os.path.join(config.weights_dir, "scrfd_2.5g_bnkps.onnx")
+            self.det_model = get_insightface_model(local_25g, providers=providers)
+            self.det_model.prepare(ctx_id=ctx_id, input_size=config.det_size, det_thresh=config.track_low_thresh)
+            print(f"[SCRFD] Ready (SCRFD_2.5G_KPS '{local_25g}' on {providers[0]})")
         else:
-            # Downloads & caches InsightFace's official SCRFD_KPS detector automatically
-            app = FaceAnalysis(
-                name=config.scrfd_pack_name,
-                allowed_modules=["detection"],
-                providers=providers,
-            )
-            ctx_id = 0 if "CUDAExecutionProvider" in providers else -1
-            app.prepare(ctx_id=ctx_id, det_thresh=config.track_low_thresh, det_size=config.det_size)
-            self.det_model = app.det_model
-            print(f"[SCRFD] Ready (InsightFace '{config.scrfd_pack_name}' 5-landmark SCRFD detector on {providers[0]})")
+            pack_name = config.scrfd_pack_name
+            try:
+                app = FaceAnalysis(
+                    name=pack_name,
+                    allowed_modules=["detection"],
+                    providers=providers,
+                )
+                app.prepare(ctx_id=ctx_id, det_thresh=config.track_low_thresh, det_size=config.det_size)
+                self.det_model = app.det_model
+            except Exception as exc:
+                if pack_name != "buffalo_s":
+                    print(f"[SCRFD] Warning: pack '{pack_name}' failed ({exc}); falling back to 'buffalo_s'")
+                    pack_name = "buffalo_s"
+                    app = FaceAnalysis(
+                        name=pack_name,
+                        allowed_modules=["detection"],
+                        providers=providers,
+                    )
+                    app.prepare(ctx_id=ctx_id, det_thresh=config.track_low_thresh, det_size=config.det_size)
+                    self.det_model = app.det_model
+                else:
+                    raise
+            print(f"[SCRFD] Ready (InsightFace '{pack_name}' 5-landmark SCRFD detector on {providers[0]})")
 
-    def detect(self, frame_bgr: np.ndarray, min_score: float = 0.15) -> List[FaceDetection]:
+    @staticmethod
+    def _enhance_lowlight_bgr(frame_bgr: np.ndarray, gamma: float = 0.55) -> np.ndarray:
+        lab = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2LAB)
+        l, a, b = cv2.split(lab)
+        clahe = cv2.createCLAHE(clipLimit=3.0, tileGridSize=(8, 8))
+        l2 = clahe.apply(l)
+        lut = np.array([((i / 255.0) ** gamma) * 255.0 for i in range(256)], dtype=np.uint8)
+        l2 = cv2.LUT(l2, lut)
+        return cv2.cvtColor(cv2.merge([l2, a, b]), cv2.COLOR_LAB2BGR)
+
+    @staticmethod
+    def _bbox_iou(box_a: np.ndarray, box_b: np.ndarray) -> float:
+        x1 = max(float(box_a[0]), float(box_b[0]))
+        y1 = max(float(box_a[1]), float(box_b[1]))
+        x2 = min(float(box_a[2]), float(box_b[2]))
+        y2 = min(float(box_a[3]), float(box_b[3]))
+        inter = max(0.0, x2 - x1) * max(0.0, y2 - y1)
+        area_a = max(0.0, float(box_a[2] - box_a[0])) * max(0.0, float(box_a[3] - box_a[1]))
+        area_b = max(0.0, float(box_b[2] - box_b[0])) * max(0.0, float(box_b[3] - box_b[1]))
+        return inter / (area_a + area_b - inter + 1e-6)
+
+    def _run_raw_detect(self, frame_bgr: np.ndarray, min_score: float) -> List[FaceDetection]:
         self.det_model.det_thresh = min_score
         bboxes, kpss = self.det_model.detect(frame_bgr, input_size=self.config.det_size, max_num=0, metric="default")
         results: List[FaceDetection] = []
@@ -220,6 +265,30 @@ class SCRFDDetector:
             score = float(bboxes[i, 4])
             lms = kpss[i].astype(np.float32).reshape(5, 2)
             results.append(FaceDetection(bbox=box, score=score, landmarks=lms))
+        return results
+
+    def detect(self, frame_bgr: np.ndarray, min_score: float = 0.15) -> List[FaceDetection]:
+        results = self._run_raw_detect(frame_bgr, min_score)
+        if not self.config.enable_lowlight_fallback:
+            return results
+
+        max_score = max((d.score for d in results), default=0.0)
+        if max_score < self.config.track_high_thresh:
+            small = cv2.resize(frame_bgr, (160, 90), interpolation=cv2.INTER_AREA)
+            l_chan = cv2.cvtColor(small, cv2.COLOR_BGR2LAB)[:, :, 0]
+            mean_l = float(np.mean(l_chan))
+            p20_l = float(np.percentile(l_chan, 20))
+            p95_l = float(np.percentile(l_chan, 95))
+            if mean_l < 100.0 or (p95_l - p20_l) > 130.0:
+                enhanced = self._enhance_lowlight_bgr(frame_bgr, gamma=0.55)
+                enh_results = self._run_raw_detect(enhanced, min_score)
+                if enh_results:
+                    merged = sorted(results + enh_results, key=lambda d: -d.score)
+                    kept: List[FaceDetection] = []
+                    for cand in merged:
+                        if all(self._bbox_iou(cand.bbox, k.bbox) < 0.45 for k in kept):
+                            kept.append(cand)
+                    return kept
         return results
 
 
@@ -382,9 +451,12 @@ class ByteTracker:
 
 class EdgeFaceONNX:
     def __init__(self, config: PipelineConfig, custom_onnx_path: Optional[str] = None):
+        self.config = config
         model_path = custom_onnx_path or os.path.join(config.weights_dir, "edgeface_xs_gamma_06.onnx")
         if not custom_onnx_path:
             download_file_if_missing(EDGEFACE_ONNX_URL, model_path)
+        elif not os.path.exists(model_path):
+            raise FileNotFoundError(f"Custom EdgeFace ONNX file not found: {model_path}")
 
         providers = get_onnx_providers()
         self.session = ort.InferenceSession(model_path, providers=providers)
@@ -392,57 +464,124 @@ class EdgeFaceONNX:
         self.output_name = self.session.get_outputs()[0].name
         print(f"[EdgeFace] Loaded '{os.path.basename(model_path)}' on {providers[0]}")
 
+    @staticmethod
+    def enhance_aligned_roi(aligned_bgr_112: np.ndarray) -> np.ndarray:
+        """Applies adaptive CLAHE + Gamma when aligned face crop LAB luminance L < 80."""
+        lab = cv2.cvtColor(aligned_bgr_112, cv2.COLOR_BGR2LAB)
+        l, a, b = cv2.split(lab)
+        mean_l = float(l.mean())
+        if mean_l < 80.0:
+            clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(4, 4))
+            l2 = clahe.apply(l)
+            gamma = max(0.55, min(0.95, mean_l / 95.0))
+            lut = np.array([((i / 255.0) ** gamma) * 255.0 for i in range(256)], dtype=np.uint8)
+            l2 = cv2.LUT(l2, lut)
+            return cv2.cvtColor(cv2.merge([l2, a, b]), cv2.COLOR_LAB2BGR)
+        return aligned_bgr_112
+
+    def _extract_single_raw(self, aligned_bgr_112: np.ndarray) -> np.ndarray:
+        rgb = cv2.cvtColor(aligned_bgr_112, cv2.COLOR_BGR2RGB).astype(np.float32)
+        tensor = (rgb / 127.5) - 1.0  # Image normalization to [-1, 1]
+        tensor = np.transpose(tensor, (2, 0, 1))[None, ...]  # HWC -> NCHW
+        emb = self.session.run([self.output_name], {self.input_name: tensor})[0].flatten()
+        norm = np.linalg.norm(emb)
+        return emb / max(norm, 1e-8)
+
     def extract_embedding(self, aligned_bgr_112: np.ndarray) -> np.ndarray:
         """
         Converts 112x112 BGR aligned face -> RGB -> normalized [-1, 1] NCHW tensor
         and returns an L2-normalized 512-D float32 embedding vector.
         """
-        rgb = cv2.cvtColor(aligned_bgr_112, cv2.COLOR_BGR2RGB).astype(np.float32)
-        tensor = (rgb / 127.5) - 1 # Image normalization to [-1, 1]
-        tensor = np.transpose(tensor, (2, 0, 1))[None, ...]  # Convert from HWC (Height - Width - Channel) to NCHW (Batch - Channel - Height - Width)
-        emb = self.session.run([self.output_name], {self.input_name: tensor})[0].flatten()
-        norm = np.linalg.norm(emb)
-        return emb / max(norm, 1e-8)
+        img = self.enhance_aligned_roi(aligned_bgr_112) if self.config.enable_roi_enhance else aligned_bgr_112
+        e1 = self._extract_single_raw(img)
+        if not self.config.enable_flip_tta:
+            return e1
+        e2 = self._extract_single_raw(cv2.flip(img, 1))
+        comb = e1 + e2
+        norm = np.linalg.norm(comb)
+        return comb / max(norm, 1e-8)
+
+    @staticmethod
+    def _apply_neutral_mask_112(aligned_bgr_112: np.ndarray) -> np.ndarray:
+        out = aligned_bgr_112.copy()
+        pts = np.array([[56, 62], [96, 67], [92, 102], [56, 111], [20, 102], [16, 67]], dtype=np.int32)
+        cv2.fillPoly(out, [pts], (180, 160, 130))
+        return out
+
+    def build_enrollment_template(self, aligned_bgr_112: np.ndarray) -> np.ndarray:
+        """Builds single or multi-template (clean + optional synthetic masked) enrollment array."""
+        base_emb = self.extract_embedding(aligned_bgr_112)
+        if not self.config.enable_synth_mask_template:
+            return base_emb
+        masked_emb = self.extract_embedding(self._apply_neutral_mask_112(aligned_bgr_112))
+        return np.stack([base_emb, masked_emb], axis=0)
+
+    @staticmethod
+    def compute_template_similarity(emb: np.ndarray, ref: np.ndarray) -> float:
+        if ref.ndim == 2:
+            return float(np.max(ref @ emb))
+        return float(np.dot(emb, ref))
 
 
 class RepGhostFAS(nn.Module if TORCH_AVAILABLE else object):
     def __init__(self, config: PipelineConfig, custom_fas_ckpt: Optional[str] = None):
+        if TORCH_AVAILABLE:
+            super().__init__()
         self.config = config
         self.custom_ckpt_loaded = False
+        self.custom_onnx_loaded = False
         self.torch_model = None
+        self.custom_ort_session = None
+        self.ort_session = None
 
-        # Build RepGhostFAS PyTorch model (RepGhostNet-0.5x + structural re-parameterization)
-        if TORCH_AVAILABLE:
-            try:
-                self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-                self.torch_model = timm.create_model(
-                    "repghostnet_050.in1k",
-                    pretrained=(custom_fas_ckpt is None),
-                    num_classes=2,
-                ).to(self.device)
-                if custom_fas_ckpt and os.path.exists(custom_fas_ckpt):
-                    state = torch.load(custom_fas_ckpt, map_location=self.device)
-                    self.torch_model.load_state_dict(state, strict=False)
-                    self.custom_ckpt_loaded = True
-                    print(f"[RepGhostFAS] Loaded custom trained RepGhostFAS checkpoint: {custom_fas_ckpt}")
-                self.torch_model.eval()
-                # Fold parallel BatchNorm branches into single convolutions for fast edge inference
-                if hasattr(timm.utils, "reparameterize_model"):
-                    self.torch_model = timm.utils.reparameterize_model(self.torch_model)
-                print(f"[RepGhostFAS] Initialized RepGhostNet-0.5x re-parameterized backbone on {self.device}")
-            except Exception as exc:
-                print(f"[RepGhostFAS] Note: timm RepGhostNet init skipped ({exc}); using ONNX FAS engine.")
+        providers = get_onnx_providers()
 
-        # 2. Load real pretrained ONNX anti-spoofing weights so live webcam spoof detection works immediately
+        if custom_fas_ckpt is not None:
+            if not os.path.exists(custom_fas_ckpt):
+                raise FileNotFoundError(f"Custom RepGhostFAS model file not found: {custom_fas_ckpt}")
+
+            if custom_fas_ckpt.lower().endswith(".onnx"):
+                self.custom_ort_session = ort.InferenceSession(custom_fas_ckpt, providers=providers)
+                inp = self.custom_ort_session.get_inputs()[0]
+                self.custom_input_name = inp.name
+                self.custom_output_name = self.custom_ort_session.get_outputs()[0].name
+                h = inp.shape[2] if isinstance(inp.shape[2], int) else 112
+                w = inp.shape[3] if isinstance(inp.shape[3], int) else 112
+                self.input_hw = (int(h), int(w))
+                self.custom_onnx_loaded = True
+                print(
+                    f"[RepGhostFAS] Loaded custom ONNX '{os.path.basename(custom_fas_ckpt)}' "
+                    f"({self.input_hw[1]}x{self.input_hw[0]}) on {providers[0]}"
+                )
+                return
+
+            if not TORCH_AVAILABLE:
+                raise ImportError("PyTorch and timm are required to load a .pth RepGhostFAS checkpoint.")
+
+            self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+            self.torch_model = timm.create_model(
+                "repghostnet_050.in1k",
+                pretrained=False,
+                num_classes=2,
+            ).to(self.device)
+            state = torch.load(custom_fas_ckpt, map_location=self.device)
+            self.torch_model.load_state_dict(state, strict=True)
+            self.torch_model.eval()
+            if hasattr(timm.utils, "reparameterize_model"):
+                self.torch_model = timm.utils.reparameterize_model(self.torch_model)
+            self.custom_ckpt_loaded = True
+            print(f"[RepGhostFAS] Loaded custom RepGhostFAS .pth (re-parameterized) on {self.device}: {custom_fas_ckpt}")
+            return
+
+        # Pretrained ONNX fallback (MiniFASNetV2.onnx) when no custom checkpoint is provided
         fas_onnx_path = os.path.join(config.weights_dir, "MiniFASNetV2.onnx")
         download_file_if_missing(FAS_ONNX_URL, fas_onnx_path)
-        providers = get_onnx_providers()
         self.ort_session = ort.InferenceSession(fas_onnx_path, providers=providers)
         inp = self.ort_session.get_inputs()[0]
         self.input_name = inp.name
         self.input_hw = (int(inp.shape[2]), int(inp.shape[3]))  # (80, 80)
         self.output_name = self.ort_session.get_outputs()[0].name
-        print(f"[RepGhostFAS] Active real-time liveness ONNX engine ready ({self.input_hw[1]}x{self.input_hw[0]})")
+        print(f"[RepGhostFAS] Active baseline liveness ONNX engine ready ({self.input_hw[1]}x{self.input_hw[0]})")
 
     def _crop_with_scale(self, frame_bgr: np.ndarray, bbox: np.ndarray, out_hw: Tuple[int, int]) -> np.ndarray:
         src_h, src_w = frame_bgr.shape[:2]
@@ -463,13 +602,20 @@ class RepGhostFAS(nn.Module if TORCH_AVAILABLE else object):
         return cv2.resize(crop, (out_hw[1], out_hw[0]), interpolation=cv2.INTER_LINEAR)
 
     def check_liveness(self, frame_bgr: np.ndarray, bbox: np.ndarray) -> Tuple[bool, float]:
-        # return True, 1.0
-    
         """
         Returns (is_real, liveness_probability) for the detected face.
-        Uses custom RepGhostFAS weights if provided, otherwise uses the pretrained
-        ONNX anti-spoofing engine (while exercising RepGhostFAS forward pass when available).
+        Uses custom RepGhostFAS (.onnx or .pth) if provided, otherwise uses MiniFASNetV2.onnx.
         """
+        if self.custom_onnx_loaded and self.custom_ort_session is not None:
+            patch = self._crop_with_scale(frame_bgr, bbox, self.input_hw)
+            rgb = cv2.cvtColor(patch, cv2.COLOR_BGR2RGB).astype(np.float32) / 255.0
+            blob = np.transpose(rgb, (2, 0, 1))[None, ...]
+            logits = self.custom_ort_session.run([self.custom_output_name], {self.custom_input_name: blob})[0]
+            exp_logits = np.exp(logits - np.max(logits, axis=1, keepdims=True))
+            probs = exp_logits / np.sum(exp_logits, axis=1, keepdims=True)
+            real_prob = float(probs[0, 1])
+            return real_prob >= self.config.liveness_thresh, round(real_prob, 3)
+
         if self.custom_ckpt_loaded and self.torch_model is not None:
             patch = self._crop_with_scale(frame_bgr, bbox, (112, 112))
             rgb = cv2.cvtColor(patch, cv2.COLOR_BGR2RGB).astype(np.float32) / 255.0
@@ -587,7 +733,7 @@ class LaptopFacePipeline:
             return False, msg
 
         aligned = self.aligner.align(frame_bgr, face.landmarks)
-        emb = self.recognizer.extract_embedding(aligned)
+        emb = self.recognizer.build_enrollment_template(aligned)
 
         with self.lock:
             self.user_db[user_name] = emb
@@ -628,7 +774,7 @@ class LaptopFacePipeline:
                     with self.lock:
                         gallery = dict(self.user_db)
                     for name, ref_emb in gallery.items():
-                        sim = float(np.dot(emb, ref_emb))
+                        sim = EdgeFaceONNX.compute_template_similarity(emb, ref_emb)
                         if sim > best_sim:
                             best_sim = sim
                             if sim >= self.cfg.similarity_thresh:
@@ -774,11 +920,18 @@ def main():
     parser.add_argument("--signup-image", type=str, default=None, help="Optional: Sign up from an image file before opening camera")
     parser.add_argument("--scrfd-onnx", type=str, default=None, help="Optional path to custom SCRFD_2.5G_KPS ONNX file")
     parser.add_argument("--edgeface-onnx", type=str, default=None, help="Optional path to custom EdgeFace ONNX file")
-    parser.add_argument("--repghostfas-ckpt", type=str, default=None, help="Optional path to custom RepGhostFAS .pth checkpoint")
+    parser.add_argument("--repghostfas-ckpt", type=str, default=None, help="Optional path to custom RepGhostFAS (.pth or .onnx) file")
+    parser.add_argument("--det-thresh", type=float, default=0.50, help="SCRFD detection threshold (default: 0.50)")
+    parser.add_argument("--liveness-thresh", type=float, default=0.55, help="RepGhostFAS liveness threshold (default: 0.55)")
     parser.add_argument("--sim-thresh", type=float, default=0.42, help="EdgeFace cosine similarity threshold (default: 0.42)")
     args = parser.parse_args()
 
-    cfg = PipelineConfig(camera_id=args.camera, similarity_thresh=args.sim_thresh)
+    cfg = PipelineConfig(
+        camera_id=args.camera,
+        track_high_thresh=args.det_thresh,
+        liveness_thresh=args.liveness_thresh,
+        similarity_thresh=args.sim_thresh,
+    )
     # Config pipeline and model selection
     pipeline = LaptopFacePipeline(
         cfg,

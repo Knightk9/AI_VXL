@@ -214,6 +214,11 @@ def cmd_ingest_recog(
     """
     rng = random.Random(seed)
     os.makedirs(out_dir, exist_ok=True)
+    existing_ids = {
+        fn.split("_")[0]
+        for fn in os.listdir(out_dir)
+        if fn.startswith("pub") and "_" in fn
+    }
     extractor = PublicSCRFDExtractor()
 
     person_folders = sorted([
@@ -226,6 +231,14 @@ def cmd_ingest_recog(
 
     rng.shuffle(person_folders)
     selected_folders = person_folders[:max_people]
+
+    for idx in range(len(selected_folders)):
+        cand_id = f"pub{id_offset + idx:04d}"
+        if cand_id in existing_ids:
+            raise ValueError(
+                f"[Ingest-Recog] Identity ID collision detected: '{cand_id}' already exists in '{out_dir}'. "
+                f"Pass a non-overlapping --id-offset (e.g. --id-offset 1000)."
+            )
 
     total_saved = 0
     total_skipped = 0
@@ -282,32 +295,48 @@ def _infer_fas_tags_from_path(filepath: str, celeba_meta: Optional[Dict[str, Any
     norm_parts = filepath.replace("\\", "/").split("/")
     lower_parts = [p.lower() for p in norm_parts]
 
-    # Determine real vs spoof
-    is_spoof = any(k in lower_parts for k in ("spoof", "fake", "attack", "print", "replay"))
+    # Determine real vs spoof (ignore root folder name like 'celeba_spoof')
+    rel_parts = [p for p in lower_parts[:-1] if p not in ("celeba_spoof", "02_public_raw", "03_public_converted", "fas_pub")]
+    if any(p in ("live", "real") for p in rel_parts):
+        is_spoof = False
+    else:
+        is_spoof = any(
+            any(k in part for k in ("spoof", "fake", "attack", "print", "replay"))
+            for part in rel_parts
+        )
     live_tag = "real"
     light_tag = "norm"
 
     if is_spoof:
         # Infer PAI type from folder/filename or CelebA-Spoof metadata
-        joined = "/".join(lower_parts)
+        joined = "/".join(rel_parts + [lower_parts[-1]])
         if "oled" in joined or "phone" in joined:
             live_tag = "spoof-oled"
         elif "lcd" in joined or "pad" in joined or "pc" in joined or "replay" in joined:
             live_tag = "spoof-lcd"
-        elif "gloss" in joined or "photo" in joined:
+        elif "printg" in joined or "gloss" in joined or "photo" in joined:
             live_tag = "spoof-printg"
-        else:
+        elif "print" in joined:
             live_tag = "spoof-printm"
+        else:
+            live_tag = "spoof-celeba"
 
-    # Extract subject ID from parent folder; if parent is just the dataset root (no per-person subfolders),
-    # assign each image a unique subject_key so train/val/test splits distribute evenly!
+    # Extract subject ID from folder hierarchy:
+    # Supports both `{split}/{subj_id}/{live|spoof}/file` and `{split}/{class_dir}/{subj_id}/file`
     subject_key = os.path.splitext(os.path.basename(filepath))[0]
-    for i, part in enumerate(lower_parts):
-        if part in ("live", "spoof", "real", "fake") and i >= 1:
-            cand = norm_parts[i - 1]
-            if cand.lower() not in ("celeba_spoof", "02_public_raw", "data", "train", "test", "val"):
-                subject_key = cand
-            break
+    reserved = {
+        "celeba_spoof", "02_public_raw", "data", "train", "test", "val", "valid",
+        "live", "spoof", "real", "fake", "spoof-printm", "spoof-printg", "spoof-lcd", "spoof-oled", "spoof-celeba",
+    }
+    if len(norm_parts) >= 2 and norm_parts[-2].lower() not in reserved:
+        subject_key = norm_parts[-2]
+    else:
+        for i, part in enumerate(lower_parts):
+            if (part in ("live", "spoof", "real", "fake") or part.startswith("spoof-")) and i >= 1:
+                cand = norm_parts[i - 1]
+                if cand.lower() not in reserved:
+                    subject_key = cand
+                break
 
     # Override with exact CelebA-Spoof 44-dim label array if JSON metadata is available
     # CelebA-Spoof indices: [40]=spoof_type (0=Live, 1-3=Print, 4-6=Paper/Mask, 7-9=Replay), [41]=illumination, [43]=is_spoof
@@ -345,8 +374,9 @@ def cmd_ingest_fas(
     seed: int = 42,
 ):
     """
-    Converts CelebA-Spoof or any `live/` + `spoof/` FAS dataset into 9-field format
-    (`fasXXXX_unk_{live}_na_{light}_na_clean_raw_{seq}.png`) with SCRFD LabelMe JSONs.
+    Converts CelebA-Spoof or any `live/` + `spoof/` (optionally split into `train/`, `val/`, `test/`)
+    FAS dataset into 9-field format (`fasXXXX_unk_{live}_na_{light}_na_clean_raw_{seq}.jpg`)
+    with strict full-frame SCRFD LabelMe JSONs (rejecting tight crops > 80% bbox coverage).
     """
     rng = random.Random(seed)
     os.makedirs(out_dir, exist_ok=True)
@@ -358,55 +388,101 @@ def cmd_ingest_fas(
             celeba_meta = json.load(f)
         print(f"[Ingest-FAS] Loaded CelebA-Spoof metadata JSON ({len(celeba_meta)} entries).")
 
-    real_candidates, spoof_candidates = [], []
-    for dirpath, _, filenames in os.walk(src_dir):
-        for fn in filenames:
-            if not fn.lower().endswith(IMAGE_EXTS):
-                continue
-            fpath = os.path.join(dirpath, fn)
-            subj, live_tag, light_tag = _infer_fas_tags_from_path(fpath, celeba_meta)
-            if live_tag == "real":
-                real_candidates.append((fpath, subj, live_tag, light_tag))
-            else:
-                spoof_candidates.append((fpath, subj, live_tag, light_tag))
+    # Detect explicit split subdirectories (train / val|valid / test)
+    split_dirs: List[Tuple[Optional[str], str]] = []
+    for sp_cand, norm_sp in [("train", "train"), ("val", "val"), ("valid", "val"), ("test", "test")]:
+        sp_path = os.path.join(src_dir, sp_cand)
+        if os.path.isdir(sp_path):
+            split_dirs.append((norm_sp, sp_path))
+    if not split_dirs:
+        split_dirs = [(None, src_dir)]
 
-    rng.shuffle(real_candidates)
-    rng.shuffle(spoof_candidates)
-    chosen = real_candidates[:max_real] + spoof_candidates[:max_spoof]
-    print(f"[Ingest-FAS] Found {len(real_candidates)} real & {len(spoof_candidates)} spoof -> ingesting {len(chosen)} images...")
+    def _collect_candidates(scan_root: str) -> Tuple[List[Any], List[Any]]:
+        reals, spoofs = [], []
+        for dirpath, _, filenames in os.walk(scan_root):
+            for fn in sorted(filenames):
+                if not fn.lower().endswith(IMAGE_EXTS):
+                    continue
+                fpath = os.path.join(dirpath, fn)
+                subj, live_tag, light_tag = _infer_fas_tags_from_path(fpath, celeba_meta)
+                item = (fpath, subj, live_tag, light_tag)
+                if live_tag == "real":
+                    reals.append(item)
+                else:
+                    spoofs.append(item)
+        rng.shuffle(reals)
+        rng.shuffle(spoofs)
+        return reals, spoofs
 
     subj_to_fas_id: Dict[str, str] = {}
     seq_counters: Dict[str, int] = defaultdict(int)
-    saved_real, saved_spoof, skipped = 0, 0, 0
+    saved_real, saved_spoof, skipped_scrfd, skipped_tight = 0, 0, 0, 0
 
-    for fpath, subj, live_tag, light_tag in chosen:
-        img = cv2.imread(fpath)
-        if img is None:
-            continue
-        res = extractor.extract_face_for_tight_crop(img)
-
-        if subj not in subj_to_fas_id:
-            subj_to_fas_id[subj] = f"fas{len(subj_to_fas_id) + 1:04d}"
-        fas_id = subj_to_fas_id[subj]
-
-        prefix = f"{fas_id}_unk_{live_tag}_na_{light_tag}_na_clean_raw"
-        seq_counters[prefix] += 1
-        out_name = f"{prefix}_{seq_counters[prefix]:02d}.png"
-        out_path = os.path.join(out_dir, out_name)
-
-        bbox, lms = res
-        h, w = img.shape[:2]
-        cv2.imwrite(out_path, img)
-        save_labelme_json(out_path, h, w, fas_id, bbox, lms)
-
-        if live_tag == "real":
-            saved_real += 1
+    for split_name, scan_root in split_dirs:
+        reals, spoofs = _collect_candidates(scan_root)
+        # Allocate quota across splits if split dirs exist (or full quota if flat)
+        if split_name == "train":
+            cap_r = int(max_real * 0.70)
+            cap_s = int(max_spoof * 0.70)
+        elif split_name == "val":
+            cap_r = int(max_real * 0.15)
+            cap_s = int(max_spoof * 0.15)
+        elif split_name == "test":
+            cap_r = max_real - int(max_real * 0.70) - int(max_real * 0.15)
+            cap_s = max_spoof - int(max_spoof * 0.70) - int(max_spoof * 0.15)
         else:
-            saved_spoof += 1
+            cap_r, cap_s = max_real, max_spoof
+
+        chosen = reals[:cap_r] + spoofs[:cap_s]
+        target_dir = os.path.join(out_dir, split_name) if split_name else out_dir
+        os.makedirs(target_dir, exist_ok=True)
+        print(
+            f"[Ingest-FAS] Split='{split_name or 'flat'}': found {len(reals)} real & {len(spoofs)} spoof "
+            f"-> processing {len(chosen)} images into '{target_dir}'..."
+        )
+
+        for fpath, subj, live_tag, light_tag in chosen:
+            img = cv2.imread(fpath)
+            if img is None:
+                continue
+            h, w = img.shape[:2]
+            if min(h, w) < 120:
+                skipped_tight += 1
+                continue
+
+            res = extractor.extract_single_face(img)
+            if res is None:
+                skipped_scrfd += 1
+                continue
+
+            bbox, lms = res
+            bw, bh = bbox[2] - bbox[0], bbox[3] - bbox[1]
+            if (bw / max(1, w)) > 0.80 or (bh / max(1, h)) > 0.80:
+                skipped_tight += 1
+                continue
+
+            subj_key = f"{split_name or 'flat'}:{subj}"
+            if subj_key not in subj_to_fas_id:
+                subj_to_fas_id[subj_key] = f"fas{len(subj_to_fas_id) + 1:04d}"
+            fas_id = subj_to_fas_id[subj_key]
+
+            prefix = f"{fas_id}_unk_{live_tag}_na_{light_tag}_na_clean_raw"
+            seq_counters[prefix] += 1
+            out_name = f"{prefix}_{seq_counters[prefix]:02d}.jpg"
+            out_path = os.path.join(target_dir, out_name)
+
+            cv2.imwrite(out_path, img, [int(cv2.IMWRITE_JPEG_QUALITY), 95])
+            save_labelme_json(out_path, h, w, fas_id, bbox, lms)
+
+            if live_tag == "real":
+                saved_real += 1
+            else:
+                saved_spoof += 1
 
     print(
-        f"[Ingest-FAS] Done! Saved {saved_real} real + {saved_spoof} spoof images across "
-        f"{len(subj_to_fas_id)} FAS identities into '{out_dir}' (skipped {skipped} undetectable)."
+        f"[Ingest-FAS] Done! Saved {saved_real} real + {saved_spoof} spoof full-frame images across "
+        f"{len(subj_to_fas_id)} FAS identities into '{out_dir}' "
+        f"(skipped: {skipped_scrfd} no-SCRFD, {skipped_tight} tight-crop/tiny)."
     )
 
 
@@ -560,12 +636,77 @@ def _scan_source_dir(directory: str, source_tag: str) -> List[Dict[str, Any]]:
     return records
 
 
+def _stratified_local_split(
+    local_recs: List[Dict[str, Any]], seed: int = 42
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """
+    When only 1-3 local enrolled subjects exist, separates `gal` enrollment images
+    (placed into BOTH val & test `enrolled_gallery`) from probe images, and splits
+    probes deterministically 50% train / 20% val / 30% test stratified per
+    (person_id, is_real, spoof_type, primary_light, primary_occ).
+    """
+    rng = random.Random(seed)
+    galleries: List[Dict[str, Any]] = []
+    probes_by_stratum: Dict[Tuple[str, bool, str, str, str], List[Dict[str, Any]]] = defaultdict(list)
+
+    for r in local_recs:
+        if len(r["faces"]) == 1 and r["faces"][0]["role"] == "gal":
+            galleries.append(r)
+        else:
+            f0 = r["faces"][0]
+            cond = r["conditions"]
+            key = (
+                f0["person_id"],
+                bool(f0["is_real"]),
+                str(f0["spoof_type"]),
+                cond["light"][0] if cond["light"] else "norm",
+                cond["occlusion"][0] if cond["occlusion"] else "clean",
+            )
+            probes_by_stratum[key].append(r)
+
+    # First ensure minority (person_id, is_real, spoof_type) buckets have representation in val/test/train
+    train_l, val_l, test_l = [], [], []
+    by_user_class: Dict[Tuple[str, bool, str], List[Dict[str, Any]]] = defaultdict(list)
+    for key in sorted(probes_by_stratum.keys()):
+        items = list(probes_by_stratum[key])
+        rng.shuffle(items)
+        by_user_class[(key[0], key[1], key[2])].extend(items)
+
+    # Deterministic interleaved stratified assignment per (person_id, is_real, spoof_type)
+    # 10-slot pattern: 5 train, 2 val, 3 test -> [tr, te, tr, va, tr, te, tr, va, te, tr]
+    pattern = ["train", "test", "train", "val", "train", "test", "train", "val", "test", "train"]
+    for uc_key in sorted(by_user_class.keys()):
+        bucket = by_user_class[uc_key]
+        # Keep stratum order while interleaving within strata: sort by stratum tag then shuffle deterministically inside each
+        grouped: Dict[Tuple[str, str], List[Dict[str, Any]]] = defaultdict(list)
+        for r in bucket:
+            c = r["conditions"]
+            grouped[(c["light"][0], c["occlusion"][0])].append(r)
+        ordered = []
+        for sk in sorted(grouped.keys()):
+            sub = grouped[sk]
+            rng.shuffle(sub)
+            ordered.extend(sub)
+        # Re-interleave by taking every stride so conditions spread across train/val/test
+        for idx, rec in enumerate(ordered):
+            slot = pattern[idx % len(pattern)]
+            if slot == "train":
+                train_l.append(rec)
+            elif slot == "val":
+                val_l.append(rec)
+            else:
+                test_l.append(rec)
+
+    return galleries, train_l, val_l, test_l
+
+
 def cmd_build_splits(
     root_dir: str,
     local_train: Optional[str],
     local_val: Optional[str],
     local_test: Optional[str],
     local_oversample_weight: float = 4.0,
+    local_mode: str = "auto",
 ):
     manifests_dir = os.path.join(root_dir, "04_manifests")
     os.makedirs(manifests_dir, exist_ok=True)
@@ -573,7 +714,18 @@ def cmd_build_splits(
     # 1. Load all 3 sources
     local_recs = _scan_source_dir(os.path.join(root_dir, "01_local_verified"), "local")
     ef_pub_recs = _scan_source_dir(os.path.join(root_dir, "03_public_converted/edgeface_pub"), "edgeface_pub")
-    fas_pub_recs = _scan_source_dir(os.path.join(root_dir, "03_public_converted/fas_pub"), "fas_pub")
+
+    fas_pub_root = os.path.join(root_dir, "03_public_converted/fas_pub")
+    has_fas_presplit = all(
+        os.path.isdir(os.path.join(fas_pub_root, sp)) for sp in ("train", "val", "test")
+    )
+    if has_fas_presplit:
+        fas_train_recs = _scan_source_dir(os.path.join(fas_pub_root, "train"), "fas_pub")
+        fas_val_recs = _scan_source_dir(os.path.join(fas_pub_root, "val"), "fas_pub")
+        fas_test_recs = _scan_source_dir(os.path.join(fas_pub_root, "test"), "fas_pub")
+        fas_pub_recs = fas_train_recs + fas_val_recs + fas_test_recs
+    else:
+        fas_pub_recs = _scan_source_dir(fas_pub_root, "fas_pub")
 
     print(f"[Scan] Loaded {len(local_recs)} local | {len(ef_pub_recs)} edgeface_pub | {len(fas_pub_recs)} fas_pub verified images.")
 
@@ -588,36 +740,60 @@ def cmd_build_splits(
     ef_by_pid = _group(ef_pub_recs)
     fas_by_pid = _group(fas_pub_recs)
 
-    # 2. Split Local IDs (explicit CLI assignment or automatic 25% train / 35% val / 40% test)
-    if local_train or local_val or local_test:
-        l_tr = [x.strip() for x in (local_train or "").split(",") if x.strip()]
-        l_va = [x.strip() for x in (local_val or "").split(",") if x.strip()]
-        l_te = [x.strip() for x in (local_test or "").split(",") if x.strip()]
-        # Verify zero overlap
-        overlap = (set(l_tr) & set(l_va)) | (set(l_tr) & set(l_te)) | (set(l_va) & set(l_te))
-        if overlap:
-            raise ValueError(f"Identity leakage detected in local split arguments: {overlap}")
-        local_splits = {"train": l_tr, "val": l_va, "test": l_te}
+    # 2. Split Local IDs (per-user-stratified for <=3 enrolled subjects, else disjoint-ID)
+    use_per_user = (local_mode == "per-user-stratified") or (
+        local_mode == "auto"
+        and not (local_train or local_val or local_test)
+        and len(local_by_pid) <= 3
+    )
+
+    if use_per_user:
+        local_galleries, local_tr_recs, local_va_recs, local_te_recs = _stratified_local_split(local_recs, seed=42)
+        local_splits_info = f"per-user-stratified ({sorted(local_by_pid.keys())})"
     else:
-        local_splits = greedy_group_marginal_split(local_by_pid, ratios=(0.25, 0.35, 0.40))
+        local_galleries = []
+        if local_train or local_val or local_test:
+            l_tr = [x.strip() for x in (local_train or "").split(",") if x.strip()]
+            l_va = [x.strip() for x in (local_val or "").split(",") if x.strip()]
+            l_te = [x.strip() for x in (local_test or "").split(",") if x.strip()]
+            overlap = (set(l_tr) & set(l_va)) | (set(l_tr) & set(l_te)) | (set(l_va) & set(l_te))
+            if overlap:
+                raise ValueError(f"Identity leakage detected in local split arguments: {overlap}")
+            local_splits = {"train": l_tr, "val": l_va, "test": l_te}
+        else:
+            local_splits = greedy_group_marginal_split(local_by_pid, ratios=(0.25, 0.35, 0.40))
+        local_tr_recs = [r for pid in local_splits["train"] for r in local_by_pid.get(pid, [])]
+        local_va_recs = [r for pid in local_splits["val"] for r in local_by_pid.get(pid, [])]
+        local_te_recs = [r for pid in local_splits["test"] for r in local_by_pid.get(pid, [])]
+        local_splits_info = f"train={local_splits['train']} | val={local_splits['val']} | test={local_splits['test']}"
 
     # 3. Split Public IDs using Greedy Marginal Group Stratification (75% train / 10% val / 15% test)
     ef_splits = greedy_group_marginal_split(ef_by_pid, ratios=(0.75, 0.10, 0.15))
-    fas_splits = greedy_group_marginal_split(fas_by_pid, ratios=(0.75, 0.10, 0.15))
 
-    def _gather(split_name: str) -> List[Dict[str, Any]]:
-        out = []
-        for pid in local_splits[split_name]:
-            out.extend(local_by_pid.get(pid, []))
-        for pid in ef_splits[split_name]:
-            out.extend(ef_by_pid.get(pid, []))
-        for pid in fas_splits[split_name]:
-            out.extend(fas_by_pid.get(pid, []))
-        return out
+    if has_fas_presplit:
+        fas_split_map = {"train": fas_train_recs, "val": fas_val_recs, "test": fas_test_recs}
+    else:
+        fas_splits = greedy_group_marginal_split(fas_by_pid, ratios=(0.75, 0.10, 0.15))
+        fas_split_map = {
+            sp: [r for pid in fas_splits[sp] for r in fas_by_pid.get(pid, [])]
+            for sp in ("train", "val", "test")
+        }
 
-    train_all = _gather("train")
-    val_all = _gather("val")
-    test_all = _gather("test")
+    train_all = local_tr_recs + [r for pid in ef_splits["train"] for r in ef_by_pid.get(pid, [])] + fas_split_map["train"]
+    val_all = local_galleries + local_va_recs + [r for pid in ef_splits["val"] for r in ef_by_pid.get(pid, [])] + fas_split_map["val"]
+    test_all = local_galleries + local_te_recs + [r for pid in ef_splits["test"] for r in ef_by_pid.get(pid, [])] + fas_split_map["test"]
+
+    # Post-split integrity assertions
+    tr_paths = {r["abs_path"] for r in train_all}
+    va_paths = {r["abs_path"] for r in val_all if r not in local_galleries}
+    te_paths = {r["abs_path"] for r in test_all if r not in local_galleries}
+    assert not (tr_paths & va_paths), "Probe file leakage between train and val!"
+    assert not (tr_paths & te_paths), "Probe file leakage between train and test!"
+    assert not (va_paths & te_paths), "Probe file leakage between val and test!"
+    ef_pid_sets = {sp: set(ef_splits[sp]) for sp in ("train", "val", "test")}
+    assert not (ef_pid_sets["train"] & ef_pid_sets["val"]), "edgeface_pub PID leakage train/val!"
+    assert not (ef_pid_sets["train"] & ef_pid_sets["test"]), "edgeface_pub PID leakage train/test!"
+    assert not (ef_pid_sets["val"] & ef_pid_sets["test"]), "edgeface_pub PID leakage val/test!"
 
     # 4A. Export `train_edgeface.json` (real faces only, with local oversampling weight)
     train_ef_items = []
@@ -696,6 +872,13 @@ def cmd_build_splits(
                     "faces": r["faces"],
                 })
 
+        for s in samples:
+            for f in s["faces"]:
+                if f["role"] == "knw":
+                    assert f["person_id"] in enrolled_gallery, (
+                        f"Missing '{f['person_id']}' in enrolled_gallery of {out_name}!"
+                    )
+
         out_path = os.path.join(manifests_dir, out_name)
         with open(out_path, "w", encoding="utf-8") as fp:
             json.dump({
@@ -712,7 +895,7 @@ def cmd_build_splits(
     print("\n" + "=" * 78)
     print("DATASET MERGE & SPLIT COMPLETE -> 04_manifests/")
     print("=" * 78)
-    print(f"  Local IDs Split : train={local_splits['train']} | val={local_splits['val']} | test={local_splits['test']}")
+    print(f"  Local Split     : {local_splits_info}")
     print(f"  train_edgeface  : {len(train_ef_items):5d} faces ({len({x['person_id'] for x in train_ef_items})} IDs, local weight={local_oversample_weight}x)")
     print(f"  train_fas       : {len(train_fas_items):5d} faces (real={sum(1 for x in train_fas_items if x['is_real'])}, spoof={sum(1 for x in train_fas_items if not x['is_real'])})")
     print(f"  val_manifest    : {val_n:5d} probes | {val_gal} enrolled gallery IDs")
@@ -752,6 +935,7 @@ def main():
     p_spl.add_argument("--local-val", type=str, default=None, help="Comma-separated local IDs for val (e.g. p03,p04)")
     p_spl.add_argument("--local-test", type=str, default=None, help="Comma-separated local IDs for test (e.g. p05,p06)")
     p_spl.add_argument("--local-weight", type=float, default=4.0, help="Oversampling weight for local images during training (default: 4.0)")
+    p_spl.add_argument("--local-mode", choices=["auto", "disjoint-id", "per-user-stratified"], default="auto", help="Local split mode (default: auto)")
 
     args = parser.parse_args()
     if args.command == "init":
@@ -761,7 +945,7 @@ def main():
     elif args.command == "ingest-fas":
         cmd_ingest_fas(args.src, args.out, args.max_real, args.max_spoof, args.label_json)
     elif args.command == "build-splits":
-        cmd_build_splits(args.root, args.local_train, args.local_val, args.local_test, args.local_weight)
+        cmd_build_splits(args.root, args.local_train, args.local_val, args.local_test, args.local_weight, args.local_mode)
 
 
 if __name__ == "__main__":
