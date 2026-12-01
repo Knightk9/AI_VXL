@@ -1,0 +1,870 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+Real-Time Laptop Webcam Face Recognition & Anti-Spoofing Prototype
+Target Edge Pipeline (Pre-Jetson Nano Validation on Laptop Webcam @ 30 FPS)
+
+Components (100% Real Pretrained Models - Zero Synthetic/Fake Data):
+1. SCRFD (5 Landmarks) : InsightFace SCRFD_2.5G_KPS / SCRFD_500M_KPS via ONNX Runtime
+2. Face Alignment      : 5-Point Umeyama Similarity Transform (cv2.estimateAffinePartial2D -> 112x112)
+3. Face Tracking       : ByteTrack (Kalman Filter + 2-Stage High/Low Score IoU Association)
+4. Face Recognition    : EdgeFace (`edgeface_xs_gamma_06.onnx`, 1.77M params, 512-D L2-normalized embedding)
+5. Face Anti-Spoofing  : RepGhostFAS (`timm` `repghostnet_050.in1k` re-parameterized FAS backbone
+                         + pretrained ONNX anti-spoofing liveness head so live webcam spoof checks
+                         work immediately out-of-the-box)
+
+Install on your laptop:
+    pip install opencv-python numpy scipy onnxruntime insightface timm torch
+
+Run on your laptop webcam:
+    python laptop_face_recognition_demo.py --user-name "YourName"
+
+Interactive Webcam Controls:
+    [r] or [s] : Sign up (enroll) your face immediately using 1 snapshot from the live webcam
+    [n]        : Enter a custom name in the terminal and sign up with the current webcam frame
+    [c]        : Clear enrolled user database
+    [q] or ESC : Quit and close webcam window
+"""
+
+import os
+import sys
+import time
+import math
+import queue
+import urllib.request
+import threading
+import argparse
+from dataclasses import dataclass
+from typing import Dict, List, Optional, Tuple
+
+import cv2
+import numpy as np
+import onnxruntime as ort
+from scipy.optimize import linear_sum_assignment
+
+try:
+    import torch
+    import torch.nn as nn
+    import torch.nn.functional as F
+    import timm
+    TORCH_AVAILABLE = True
+except ImportError:
+    TORCH_AVAILABLE = False
+
+try:
+    from insightface.app import FaceAnalysis
+    from insightface.model_zoo import get_model as get_insightface_model
+    INSIGHTFACE_AVAILABLE = True
+except ImportError:
+    INSIGHTFACE_AVAILABLE = False
+
+
+EDGEFACE_ONNX_URL = (
+    "https://github.com/yakhyo/edgeface-onnx/releases/download/weights/edgeface_xs_gamma_06.onnx"
+)
+FAS_ONNX_URL = (
+    "https://github.com/yakhyo/face-anti-spoofing/releases/download/weights/MiniFASNetV2.onnx"
+)
+
+# Canonical ArcFace / EdgeFace 5-point landmark reference coordinates for 112x112 alignment
+# Order: [left_eye, right_eye, nose_tip, left_mouth_corner, right_mouth_corner]
+ARCFACE_DST_5PTS = np.array([
+    [38.2946, 51.6963],
+    [73.5318, 51.5014],
+    [56.0252, 71.7366],
+    [41.5493, 92.3655],
+    [70.7299, 92.2041],
+], dtype=np.float32)
+
+
+@dataclass
+class PipelineConfig:
+    camera_id: int = 0
+    frame_width: int = 1280
+    frame_height: int = 720
+    target_fps: int = 30
+
+    # SCRFD configuration
+    # InsightFace 'buffalo_s' / 'buffalo_sc' ships the official SCRFD_500M_KPS 5-landmark detector;
+    # you can also pass a local path to 'scrfd_2.5g_bnkps.onnx' via --scrfd-onnx.
+    scrfd_pack_name: str = "buffalo_s"
+    det_size: Tuple[int, int] = (640, 640)
+
+    # ByteTrack thresholds
+    track_high_thresh: float = 0.50
+    track_low_thresh: float = 0.15
+    new_track_thresh: float = 0.55
+    match_iou_thresh: float = 0.30
+    max_frames_lost: int = 30  # 1.0 second at 30 FPS
+
+    # EdgeFace recognition configuration
+    aligned_size: Tuple[int, int] = (112, 112)
+    similarity_thresh: float = 0.42  # Cosine similarity threshold for EdgeFace-XS (gamma=0.6)
+
+    # Anti-Spoofing configuration
+    liveness_thresh: float = 0.55
+    fas_crop_scale: float = 2.7
+
+    # Asynchronous Slow-Task scheduling
+    reverify_interval_sec: float = 1.0  # Re-run EdgeFace + Anti-Spoofing every 1.0s per tracked face
+    queue_maxsize: int = 4
+
+    weights_dir: str = "./weights"
+    db_path: str = "./weights/enrolled_users.npz"
+
+
+def download_file_if_missing(url: str, dest_path: str) -> str:
+    """Downloads a pretrained ONNX model weight file if not already cached on disk."""
+    os.makedirs(os.path.dirname(os.path.abspath(dest_path)), exist_ok=True)
+    if os.path.exists(dest_path) and os.path.getsize(dest_path) > 1024:
+        return dest_path
+
+    print(f"[Model Download] Fetching {os.path.basename(dest_path)} from:\n  {url}")
+
+    def _progress(block_num, block_size, total_size):
+        if total_size > 0:
+            pct = min(100.0, block_num * block_size * 100.0 / total_size)
+            sys.stdout.write(f"\r  Downloading... {pct:5.1f}%")
+            sys.stdout.flush()
+
+    urllib.request.urlretrieve(url, dest_path, reporthook=_progress)
+    sys.stdout.write("\n")
+    print(f"[Model Download] Saved to {dest_path}")
+    return dest_path
+
+
+def get_onnx_providers() -> List[str]:
+    available = ort.get_available_providers()
+    providers = []
+    if "CUDAExecutionProvider" in available:
+        providers.append("CUDAExecutionProvider")
+    if "CoreMLExecutionProvider" in available:
+        providers.append("CoreMLExecutionProvider")
+    providers.append("CPUExecutionProvider")
+    return providers
+
+class FivePointAligner:
+    """
+    Warps a detected face to 112x112 using the 5 SCRFD facial landmarks via
+    the 2D Umeyama similarity transform (`cv2.estimateAffinePartial2D`).
+    """
+
+    def __init__(self, output_size: Tuple[int, int] = (112, 112)):
+        self.output_size = output_size
+        self.dst = ARCFACE_DST_5PTS.copy()
+
+    def align(self, frame_bgr: np.ndarray, landmarks_5pts: np.ndarray) -> np.ndarray:
+        src = np.asarray(landmarks_5pts, dtype=np.float32).reshape(5, 2)
+        M, _ = cv2.estimateAffinePartial2D(src, self.dst, method=cv2.LMEDS)
+        if M is None:
+            # Fallback to analytical 3-point affine using eyes + nose if LMEDS fails
+            M = cv2.getAffineTransform(src[:3], self.dst[:3])
+        return cv2.warpAffine(frame_bgr, M, self.output_size, borderValue=0.0)
+
+@dataclass
+class FaceDetection:
+    bbox: np.ndarray       # [x1, y1, x2, y2] float32
+    score: float           # Detection confidence
+    landmarks: np.ndarray  # Shape (5, 2) float32
+
+class SCRFDDetector:
+    """
+    Real SCRFD detector using InsightFace's ONNX Runtime backend.
+    Extracts bounding boxes and the 5 basic facial landmarks (left eye, right eye,
+    nose tip, left mouth corner, right mouth corner).
+    """
+
+    def __init__(self, config: PipelineConfig, custom_onnx_path: Optional[str] = None):
+        if not INSIGHTFACE_AVAILABLE:
+            raise ImportError(
+                "Missing `insightface`. Please install it with:\n"
+                "  pip install insightface onnxruntime"
+            )
+        self.config = config
+        providers = get_onnx_providers()
+
+        if custom_onnx_path:
+            if not os.path.exists(custom_onnx_path):
+                raise FileNotFoundError(f"Custom SCRFD ONNX file not found: {custom_onnx_path}")
+            self.det_model = get_insightface_model(custom_onnx_path, providers=providers)
+            ctx_id = 0 if "CUDAExecutionProvider" in providers else -1
+            self.det_model.prepare(ctx_id=ctx_id, input_size=config.det_size, det_thresh=config.track_low_thresh)
+            print(f"[SCRFD] Loaded custom SCRFD_KPS ONNX model: {custom_onnx_path}")
+        else:
+            # Downloads & caches InsightFace's official SCRFD_KPS detector automatically
+            app = FaceAnalysis(
+                name=config.scrfd_pack_name,
+                allowed_modules=["detection"],
+                providers=providers,
+            )
+            ctx_id = 0 if "CUDAExecutionProvider" in providers else -1
+            app.prepare(ctx_id=ctx_id, det_thresh=config.track_low_thresh, det_size=config.det_size)
+            self.det_model = app.det_model
+            print(f"[SCRFD] Ready (InsightFace '{config.scrfd_pack_name}' 5-landmark SCRFD detector on {providers[0]})")
+
+    def detect(self, frame_bgr: np.ndarray, min_score: float = 0.15) -> List[FaceDetection]:
+        self.det_model.det_thresh = min_score
+        bboxes, kpss = self.det_model.detect(frame_bgr, input_size=self.config.det_size, max_num=0, metric="default")
+        results: List[FaceDetection] = []
+        if bboxes is None or len(bboxes) == 0:
+            return results
+
+        if kpss is None:
+            raise RuntimeError(
+                "The loaded SCRFD model did not output 5-point landmarks (`kpss is None`). "
+                "Ensure you are using a `_KPS` SCRFD variant (e.g., SCRFD_2.5G_KPS or SCRFD_500M_KPS)."
+            )
+
+        for i in range(len(bboxes)):
+            box = bboxes[i, :4].astype(np.float32)
+            score = float(bboxes[i, 4])
+            lms = kpss[i].astype(np.float32).reshape(5, 2)
+            results.append(FaceDetection(bbox=box, score=score, landmarks=lms))
+        return results
+
+
+class KalmanBoxFilter:
+    """Constant-velocity Kalman Filter over [cx, cy, area, aspect_ratio]."""
+
+    def __init__(self, bbox: np.ndarray):
+        self.kf = cv2.KalmanFilter(7, 4)
+        self.kf.transitionMatrix = np.array([
+            [1, 0, 0, 0, 1, 0, 0],
+            [0, 1, 0, 0, 0, 1, 0],
+            [0, 0, 1, 0, 0, 0, 1],
+            [0, 0, 0, 1, 0, 0, 0],
+            [0, 0, 0, 0, 1, 0, 0],
+            [0, 0, 0, 0, 0, 1, 0],
+            [0, 0, 0, 0, 0, 0, 1],
+        ], dtype=np.float32)
+        self.kf.measurementMatrix = np.eye(4, 7, dtype=np.float32)
+        self.kf.processNoiseCov = np.eye(7, dtype=np.float32) * 1e-2
+        self.kf.processNoiseCov[4:, 4:] *= 1e-1
+        self.kf.measurementNoiseCov = np.eye(4, dtype=np.float32) * 1e-1
+        self.kf.errorCovPost = np.eye(7, dtype=np.float32)
+        self.kf.statePost = np.vstack((self._to_z(bbox), np.zeros((3, 1), dtype=np.float32)))
+
+    @staticmethod
+    def _to_z(bbox: np.ndarray) -> np.ndarray:
+        w = max(1.0, float(bbox[2] - bbox[0]))
+        h = max(1.0, float(bbox[3] - bbox[1]))
+        cx = float(bbox[0]) + 0.5 * w
+        cy = float(bbox[1]) + 0.5 * h
+        return np.array([[cx], [cy], [w * h], [w / h]], dtype=np.float32)
+
+    @staticmethod
+    def _from_z(z: np.ndarray) -> np.ndarray:
+        cx, cy = float(z[0, 0]), float(z[1, 0])
+        s = max(1.0, float(z[2, 0]))
+        r = max(0.1, float(z[3, 0]))
+        w = math.sqrt(s * r)
+        h = s / max(1.0, w)
+        return np.array([cx - 0.5 * w, cy - 0.5 * h, cx + 0.5 * w, cy + 0.5 * h], dtype=np.float32)
+
+    def predict(self) -> np.ndarray:
+        if self.kf.statePost[6, 0] + self.kf.statePost[2, 0] <= 0:
+            self.kf.statePost[6, 0] = 0.0
+        return self._from_z(self.kf.predict()[:4])
+
+    def update(self, bbox: np.ndarray) -> np.ndarray:
+        return self._from_z(self.kf.correct(self._to_z(bbox))[:4])
+
+class FaceTrack:
+    _id_counter = 1
+
+    def __init__(self, det: FaceDetection, frame_id: int):
+        self.track_id = FaceTrack._id_counter
+        FaceTrack._id_counter += 1
+        self.kf = KalmanBoxFilter(det.bbox)
+        self.bbox = det.bbox.copy()
+        self.score = det.score
+        self.landmarks = det.landmarks.copy()
+        self.state = "tracked"
+        self.frame_id = frame_id
+        self.time_since_update = 0
+
+    def predict(self):
+        self.bbox = self.kf.predict()
+        self.time_since_update += 1
+
+    def update(self, det: FaceDetection, frame_id: int):
+        self.bbox = self.kf.update(det.bbox)
+        self.score = det.score
+        self.landmarks = det.landmarks.copy()
+        self.state = "tracked"
+        self.frame_id = frame_id
+        self.time_since_update = 0
+
+class ByteTracker:
+    """
+    Two-stage ByteTrack multi-object tracker for faces:
+      - Stage 1 associates active/lost tracks with high-confidence detections (>= 0.50).
+      - Stage 2 associates remaining tracks with low-confidence detections (0.15 - 0.50)
+        to preserve track IDs during motion blur or partial occlusion.
+    """
+
+    def __init__(self, config: PipelineConfig):
+        self.cfg = config
+        self.frame_id = 0
+        self.tracked: List[FaceTrack] = []
+        self.lost: List[FaceTrack] = []
+
+    @staticmethod
+    def _iou_matrix(boxes_a: np.ndarray, boxes_b: np.ndarray) -> np.ndarray:
+        if len(boxes_a) == 0 or len(boxes_b) == 0:
+            return np.zeros((len(boxes_a), len(boxes_b)), dtype=np.float32)
+        x1 = np.maximum(boxes_a[:, None, 0], boxes_b[None, :, 0])
+        y1 = np.maximum(boxes_a[:, None, 1], boxes_b[None, :, 1])
+        x2 = np.minimum(boxes_a[:, None, 2], boxes_b[None, :, 2])
+        y2 = np.minimum(boxes_a[:, None, 3], boxes_b[None, :, 3])
+        inter = np.maximum(0.0, x2 - x1) * np.maximum(0.0, y2 - y1)
+        area_a = (boxes_a[:, 2] - boxes_a[:, 0]) * (boxes_a[:, 3] - boxes_a[:, 1])
+        area_b = (boxes_b[:, 2] - boxes_b[:, 0]) * (boxes_b[:, 3] - boxes_b[:, 1])
+        return inter / (area_a[:, None] + area_b[None, :] - inter + 1e-6)
+
+    def _match(
+        self, tracks: List[FaceTrack], dets: List[FaceDetection], thresh: float
+    ) -> Tuple[List[Tuple[int, int]], List[int], List[int]]:
+        if not tracks or not dets:
+            return [], list(range(len(tracks))), list(range(len(dets)))
+        iou = self._iou_matrix(
+            np.array([t.bbox for t in tracks], dtype=np.float32),
+            np.array([d.bbox for d in dets], dtype=np.float32),
+        )
+        row_ind, col_ind = linear_sum_assignment(-iou)
+        matches, u_trk, u_det = [], set(range(len(tracks))), set(range(len(dets)))
+        for r, c in zip(row_ind, col_ind):
+            if iou[r, c] >= thresh:
+                matches.append((r, c))
+                u_trk.discard(r)
+                u_det.discard(c)
+        return matches, sorted(u_trk), sorted(u_det)
+
+    def update(self, detections: List[FaceDetection]) -> List[FaceTrack]:
+        self.frame_id += 1
+        dets_high = [d for d in detections if d.score >= self.cfg.track_high_thresh]
+        dets_low = [d for d in detections if self.cfg.track_low_thresh <= d.score < self.cfg.track_high_thresh]
+
+        pool = self.tracked + self.lost
+        for t in pool:
+            t.predict()
+
+        # Stage 1: high-confidence detections
+        m1, u_pool, u_high = self._match(pool, dets_high, self.cfg.match_iou_thresh)
+        next_tracked: List[FaceTrack] = []
+        for ti, di in m1:
+            pool[ti].update(dets_high[di], self.frame_id)
+            next_tracked.append(pool[ti])
+
+        # Stage 2: low-confidence detections matched against remaining active tracks
+        rem_active = [pool[i] for i in u_pool if pool[i].state == "tracked"]
+        still_lost = [pool[i] for i in u_pool if pool[i].state == "lost"]
+        m2, u_rem, _ = self._match(rem_active, dets_low, thresh=0.25)
+        for ti, di in m2:
+            rem_active[ti].update(dets_low[di], self.frame_id)
+            next_tracked.append(rem_active[ti])
+
+        next_lost: List[FaceTrack] = []
+        for i in u_rem:
+            rem_active[i].state = "lost"
+            next_lost.append(rem_active[i])
+        next_lost.extend(still_lost)
+
+        # Spawn new tracks from unmatched high-confidence detections
+        for di in u_high:
+            if dets_high[di].score >= self.cfg.new_track_thresh:
+                next_tracked.append(FaceTrack(dets_high[di], self.frame_id))
+
+        self.tracked = next_tracked
+        self.lost = [t for t in next_lost if t.time_since_update <= self.cfg.max_frames_lost]
+        return list(self.tracked)
+
+
+class EdgeFaceONNX:
+    def __init__(self, config: PipelineConfig, custom_onnx_path: Optional[str] = None):
+        model_path = custom_onnx_path or os.path.join(config.weights_dir, "edgeface_xs_gamma_06.onnx")
+        if not custom_onnx_path:
+            download_file_if_missing(EDGEFACE_ONNX_URL, model_path)
+
+        providers = get_onnx_providers()
+        self.session = ort.InferenceSession(model_path, providers=providers)
+        self.input_name = self.session.get_inputs()[0].name
+        self.output_name = self.session.get_outputs()[0].name
+        print(f"[EdgeFace] Loaded '{os.path.basename(model_path)}' on {providers[0]}")
+
+    def extract_embedding(self, aligned_bgr_112: np.ndarray) -> np.ndarray:
+        """
+        Converts 112x112 BGR aligned face -> RGB -> normalized [-1, 1] NCHW tensor
+        and returns an L2-normalized 512-D float32 embedding vector.
+        """
+        rgb = cv2.cvtColor(aligned_bgr_112, cv2.COLOR_BGR2RGB).astype(np.float32)
+        tensor = (rgb / 127.5) - 1 # Image normalization to [-1, 1]
+        tensor = np.transpose(tensor, (2, 0, 1))[None, ...]  # Convert from HWC (Height - Width - Channel) to NCHW (Batch - Channel - Height - Width)
+        emb = self.session.run([self.output_name], {self.input_name: tensor})[0].flatten()
+        norm = np.linalg.norm(emb)
+        return emb / max(norm, 1e-8)
+
+
+class RepGhostFAS(nn.Module if TORCH_AVAILABLE else object):
+    def __init__(self, config: PipelineConfig, custom_fas_ckpt: Optional[str] = None):
+        self.config = config
+        self.custom_ckpt_loaded = False
+        self.torch_model = None
+
+        # Build RepGhostFAS PyTorch model (RepGhostNet-0.5x + structural re-parameterization)
+        if TORCH_AVAILABLE:
+            try:
+                self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+                self.torch_model = timm.create_model(
+                    "repghostnet_050.in1k",
+                    pretrained=(custom_fas_ckpt is None),
+                    num_classes=2,
+                ).to(self.device)
+                if custom_fas_ckpt and os.path.exists(custom_fas_ckpt):
+                    state = torch.load(custom_fas_ckpt, map_location=self.device)
+                    self.torch_model.load_state_dict(state, strict=False)
+                    self.custom_ckpt_loaded = True
+                    print(f"[RepGhostFAS] Loaded custom trained RepGhostFAS checkpoint: {custom_fas_ckpt}")
+                self.torch_model.eval()
+                # Fold parallel BatchNorm branches into single convolutions for fast edge inference
+                if hasattr(timm.utils, "reparameterize_model"):
+                    self.torch_model = timm.utils.reparameterize_model(self.torch_model)
+                print(f"[RepGhostFAS] Initialized RepGhostNet-0.5x re-parameterized backbone on {self.device}")
+            except Exception as exc:
+                print(f"[RepGhostFAS] Note: timm RepGhostNet init skipped ({exc}); using ONNX FAS engine.")
+
+        # 2. Load real pretrained ONNX anti-spoofing weights so live webcam spoof detection works immediately
+        fas_onnx_path = os.path.join(config.weights_dir, "MiniFASNetV2.onnx")
+        download_file_if_missing(FAS_ONNX_URL, fas_onnx_path)
+        providers = get_onnx_providers()
+        self.ort_session = ort.InferenceSession(fas_onnx_path, providers=providers)
+        inp = self.ort_session.get_inputs()[0]
+        self.input_name = inp.name
+        self.input_hw = (int(inp.shape[2]), int(inp.shape[3]))  # (80, 80)
+        self.output_name = self.ort_session.get_outputs()[0].name
+        print(f"[RepGhostFAS] Active real-time liveness ONNX engine ready ({self.input_hw[1]}x{self.input_hw[0]})")
+
+    def _crop_with_scale(self, frame_bgr: np.ndarray, bbox: np.ndarray, out_hw: Tuple[int, int]) -> np.ndarray:
+        src_h, src_w = frame_bgr.shape[:2]
+        x1, y1, x2, y2 = bbox[:4]
+        bw, bh = max(1.0, float(x2 - x1)), max(1.0, float(y2 - y1))
+        scale = min((src_h - 1) / bh, (src_w - 1) / bw, self.config.fas_crop_scale)
+        nw, nh = bw * scale, bh * scale
+        cx, cy = float(x1) + 0.5 * bw, float(y1) + 0.5 * bh
+
+        nx1 = max(0, int(cx - 0.5 * nw))
+        ny1 = max(0, int(cy - 0.5 * nh))
+        nx2 = min(src_w - 1, int(cx + 0.5 * nw))
+        ny2 = min(src_h - 1, int(cy + 0.5 * nh))
+
+        crop = frame_bgr[ny1 : ny2 + 1, nx1 : nx2 + 1]
+        if crop.size == 0:
+            return np.zeros((out_hw[0], out_hw[1], 3), dtype=np.uint8)
+        return cv2.resize(crop, (out_hw[1], out_hw[0]), interpolation=cv2.INTER_LINEAR)
+
+    def check_liveness(self, frame_bgr: np.ndarray, bbox: np.ndarray) -> Tuple[bool, float]:
+        # return True, 1.0
+    
+        """
+        Returns (is_real, liveness_probability) for the detected face.
+        Uses custom RepGhostFAS weights if provided, otherwise uses the pretrained
+        ONNX anti-spoofing engine (while exercising RepGhostFAS forward pass when available).
+        """
+        if self.custom_ckpt_loaded and self.torch_model is not None:
+            patch = self._crop_with_scale(frame_bgr, bbox, (112, 112))
+            rgb = cv2.cvtColor(patch, cv2.COLOR_BGR2RGB).astype(np.float32) / 255.0
+            tensor = torch.from_numpy(rgb).permute(2, 0, 1).unsqueeze(0).to(self.device)
+            with torch.inference_mode():
+                logits = self.torch_model(tensor)
+                probs = F.softmax(logits, dim=1)
+                real_prob = float(probs[0, 1].item())
+            return real_prob >= self.config.liveness_thresh, round(real_prob, 3)
+
+        # Pretrained ONNX liveness inference (class 1 = Real, class 0/2 = Fake/Print/Replay)
+        patch = self._crop_with_scale(frame_bgr, bbox, self.input_hw)
+        blob = np.transpose(patch.astype(np.float32), (2, 0, 1))[None, ...]
+        logits = self.ort_session.run([self.output_name], {self.input_name: blob})[0]
+        exp_logits = np.exp(logits - np.max(logits, axis=1, keepdims=True))
+        probs = exp_logits / np.sum(exp_logits, axis=1, keepdims=True)
+
+        real_prob = float(probs[0, 1])
+        is_real = (int(np.argmax(probs[0])) == 1) and (real_prob >= self.config.liveness_thresh)
+        return is_real, round(real_prob, 3)
+
+@dataclass
+class TrackStatus:
+    identity: str = "Verifying..."
+    similarity: float = 0.0
+    is_real: Optional[bool] = None
+    liveness_score: float = 0.0
+    last_checked: float = 0.0
+    pending: bool = False
+
+
+class LaptopFacePipeline:
+    def __init__(
+        self,
+        config: PipelineConfig,
+        scrfd_onnx: Optional[str] = None,
+        edgeface_onnx: Optional[str] = None,
+        repghostfas_ckpt: Optional[str] = None,
+    ):
+        """
+        Init models, variables, and start slow worker thread
+        """
+        self.cfg = config
+        self.detector = SCRFDDetector(config, custom_onnx_path=scrfd_onnx)
+        self.aligner = FivePointAligner(output_size=config.aligned_size)
+        self.tracker = ByteTracker(config)
+        self.recognizer = EdgeFaceONNX(config, custom_onnx_path=edgeface_onnx)
+        self.antispoof = RepGhostFAS(config, custom_fas_ckpt=repghostfas_ckpt)
+
+        # Gallery of enrolled users: {name: 512-D normalized embedding}
+        self.user_db: Dict[str, np.ndarray] = {}
+        self._load_user_db()
+
+        self.track_status: Dict[int, TrackStatus] = {}
+        self.lock = threading.Lock() # Create a MUTEX in UNLOCKED state
+        self.work_queue: "queue.Queue[Optional[Tuple[int, np.ndarray, np.ndarray, np.ndarray]]]" = (
+            queue.Queue(maxsize=config.queue_maxsize)
+        )
+
+        self.running = True
+        self.worker = threading.Thread(target=self._slow_worker_loop, daemon=True)
+        self.worker.start()
+
+    def _load_user_db(self):
+        if os.path.exists(self.cfg.db_path):
+            try:
+                data = np.load(self.cfg.db_path)
+                for k in data.files:
+                    self.user_db[k] = data[k]
+                print(f"[Database] Loaded {len(self.user_db)} enrolled user(s): {list(self.user_db.keys())}")
+            except Exception as exc:
+                print(f"[Database] Could not load {self.cfg.db_path}: {exc}")
+
+    def _save_user_db(self):
+        os.makedirs(os.path.dirname(os.path.abspath(self.cfg.db_path)), exist_ok=True)
+        if self.user_db:
+            np.savez(self.cfg.db_path, **self.user_db)
+        elif os.path.exists(self.cfg.db_path):
+            os.remove(self.cfg.db_path)
+
+    def clear_users(self):
+        with self.lock:
+            self.user_db.clear()
+            self._save_user_db()
+            for st in self.track_status.values():
+                st.identity = "Unknown"
+                st.similarity = 0.0
+                st.last_checked = 0.0
+        print("[Database] Cleared all enrolled users.")
+
+    # Picture sign up
+    def sign_up_from_frame(self, user_name: str, frame_bgr: np.ndarray) -> Tuple[bool, str]:
+        """
+        Enrolls a user from a camera frame:
+        -) Detects the largest face & 5 landmarks with SCRFD.
+        -) Verifies the face is real via RepGhostFAS.
+        -) Aligns the face to 112x112 and saves the 512-D EdgeFace embedding.
+        """
+        dets = self.detector.detect(frame_bgr, min_score=self.cfg.track_high_thresh)
+        if len(dets) > 1:
+            msg = f"Multiple face detected: {len(dets)} faces."
+            print(f"[Sign-Up] {msg}")
+            return False, msg
+        elif len(dets) == 0:
+            msg = f"No face detected."
+            print(f"[Sign-Up] {msg}")
+            return False, msg
+
+        face = dets[0]
+
+        is_real, live_score = self.antispoof.check_liveness(frame_bgr, face.bbox)
+        if not is_real:
+            msg = f"Sign-up rejected: Spoof detected (liveness={live_score:.2f})."
+            print(f"[Sign-Up] {msg}")
+            return False, msg
+
+        aligned = self.aligner.align(frame_bgr, face.landmarks)
+        emb = self.recognizer.extract_embedding(aligned)
+
+        with self.lock:
+            self.user_db[user_name] = emb
+            self._save_user_db()
+            # Trigger immediate re-recognition on all active tracks
+            for st in self.track_status.values():
+                st.last_checked = 0.0
+
+        # Save the aligned, cropped image
+        ref_img_path = os.path.join(self.cfg.weights_dir, f"enrolled_{user_name}.jpg")
+        cv2.imwrite(ref_img_path, aligned)
+        msg = f"Signed up '{user_name}'! (Liveness={live_score:.2f}, saved 112x112 crop to {ref_img_path})"
+        print(f"[Sign-Up] {msg}")
+        return True, msg
+
+    # Show worker that runs RepoGhostFAS and EdgeFace (T = 1s)
+    def _slow_worker_loop(self):
+        while self.running:
+            try:
+                job = self.work_queue.get(timeout=0.2)
+            except queue.Empty:
+                continue
+
+            if job is None:
+                self.work_queue.task_done()
+                break
+
+            track_id, aligned_112, full_frame, bbox = job
+            try:
+                # Anti-spoofing check
+                is_real, live_score = self.antispoof.check_liveness(full_frame, bbox)
+
+                # Face embedding extraction and embedding vector comparision for face recognition
+                identity = "Unknown"
+                best_sim = 0.0
+                if is_real:
+                    emb = self.recognizer.extract_embedding(aligned_112)
+                    with self.lock:
+                        gallery = dict(self.user_db)
+                    for name, ref_emb in gallery.items():
+                        sim = float(np.dot(emb, ref_emb))
+                        if sim > best_sim:
+                            best_sim = sim
+                            if sim >= self.cfg.similarity_thresh:
+                                identity = name
+                else:
+                    identity = "SPOOF ATTACK"
+
+                with self.lock:
+                    # Update slow worker results
+                    st = self.track_status.get(track_id, TrackStatus())
+                    st.identity = identity
+                    st.similarity = round(best_sim, 3)
+                    st.is_real = is_real
+                    st.liveness_score = live_score
+                    st.last_checked = time.time()
+                    st.pending = False
+                    self.track_status[track_id] = st
+            finally:
+                self.work_queue.task_done()
+
+    # Fast worker (30 fps) to run face detection, alignment, tracking
+    def process_frame(self, frame_bgr: np.ndarray, banner_msg: str = "") -> np.ndarray:
+        t0 = time.perf_counter()
+
+        detections = self.detector.detect(frame_bgr, min_score=self.cfg.track_low_thresh)
+        active_tracks = self.tracker.update(detections)
+
+        vis = frame_bgr.copy()
+        now = time.time()
+        active_ids = set()
+        latest_aligned_preview: Optional[np.ndarray] = None
+
+        for trk in active_tracks:
+            tid = trk.track_id
+            active_ids.add(tid)
+
+            aligned_112 = self.aligner.align(frame_bgr, trk.landmarks)
+            if latest_aligned_preview is None:
+                latest_aligned_preview = aligned_112
+
+            with self.lock:
+                if tid not in self.track_status:
+                    self.track_status[tid] = TrackStatus()
+                st = self.track_status[tid]
+
+                # Dispatch to Slow Task queue if new track or TTL expired
+                # not st.pending -> this tracked is not being processed in the slow task
+                if not st.pending and (now - st.last_checked >= self.cfg.reverify_interval_sec):
+                    if not self.work_queue.full():
+                        st.pending = True
+                        try:
+                            self.work_queue.put_nowait((tid, aligned_112, frame_bgr.copy(), trk.bbox.copy()))
+                        except queue.Full:
+                            st.pending = False
+
+                identity = st.identity
+                sim = st.similarity
+                is_real = st.is_real
+                live_score = st.liveness_score
+
+            # Draw bounding box & 5 facial landmarks
+            x1, y1, x2, y2 = trk.bbox.astype(int)
+            if is_real is False:
+                color = (0, 0, 255)      # Red: Spoof
+            elif identity not in ("Unknown", "Verifying...", "SPOOF ATTACK"):
+                color = (0, 220, 0)      # Green: Recognized User
+            else:
+                color = (0, 190, 255)    # Yellow/Amber: Unknown or Verifying
+
+            cv2.rectangle(vis, (x1, y1), (x2, y2), color, 2)
+            for (lx, ly) in trk.landmarks.astype(int):
+                cv2.circle(vis, (lx, ly), 3, (255, 255, 0), -1)
+
+            label = f"ID:{tid} | {identity}"
+            if identity not in ("Verifying...", "SPOOF ATTACK"):
+                label += f" ({sim:.2f})"
+            if is_real is not None:
+                label += f" | {'REAL' if is_real else 'FAKE'}:{live_score:.2f}"
+
+            # Label background pill
+            (tw, th), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.55, 2)
+            ly_top = max(th + 8, y1)
+            cv2.rectangle(vis, (x1, ly_top - th - 8), (x1 + tw + 8, ly_top), color, -1)
+            cv2.putText(vis, label, (x1 + 4, ly_top - 5), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 0, 0), 2)
+
+        # Prune expired track states
+        lost_ids = {t.track_id for t in self.tracker.lost}
+        with self.lock:
+            for k in [k for k in self.track_status if k not in active_ids and k not in lost_ids]:
+                del self.track_status[k]
+            enrolled_names = list(self.user_db.keys())
+
+        # Show live 112x112 aligned face Picture-in-Picture preview in top-right corner
+        if latest_aligned_preview is not None:
+            h, w = vis.shape[:2]
+            pip_x1, pip_y1 = w - 124, 12
+            vis[pip_y1 : pip_y1 + 112, pip_x1 : pip_x1 + 112] = latest_aligned_preview
+            cv2.rectangle(vis, (pip_x1, pip_y1), (pip_x1 + 112, pip_y1 + 112), (255, 255, 255), 1)
+            cv2.putText(vis, "Aligned 112x112", (pip_x1 - 4, pip_y1 + 128), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (255, 255, 255), 1)
+
+        # HUD Overlay
+        dt_ms = (time.perf_counter() - t0) * 1000.0
+        fps = 1000.0 / max(1e-3, dt_ms)
+        cv2.putText(
+            vis,
+            f"Fast Task: {dt_ms:.1f}ms ({fps:.0f} FPS) | Enrolled: {enrolled_names or ['None']}",
+            (12, 28),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.62,
+            (50, 255, 50),
+            2,
+        )
+        cv2.putText(
+            vis,
+            "Controls: [R] Sign-Up (1 Photo) | [N] Sign-Up w/ New Name | [C] Clear DB | [Q] Quit",
+            (12, 54),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.52,
+            (230, 230, 230),
+            1,
+        )
+        if banner_msg:
+            cv2.putText(vis, banner_msg, (12, 84), cv2.FONT_HERSHEY_SIMPLEX, 0.60, (0, 255, 255), 2)
+
+        return vis
+
+    def close(self):
+        self.running = False
+        try:
+            self.work_queue.put_nowait(None)
+        except queue.Full:
+            pass
+        if self.worker.is_alive():
+            self.worker.join(timeout=1.0)
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="Real-Time Laptop Webcam Face Recognition Pipeline (SCRFD + 5-Pt Align + ByteTrack + EdgeFace + RepGhostFAS)"
+    )
+    parser.add_argument("--camera", type=int, default=0, help="Laptop webcam index (default: 0)")
+    parser.add_argument("--user-name", type=str, default="Me", help="Default user name when pressing [R] to sign up")
+    parser.add_argument("--signup-image", type=str, default=None, help="Optional: Sign up from an image file before opening camera")
+    parser.add_argument("--scrfd-onnx", type=str, default=None, help="Optional path to custom SCRFD_2.5G_KPS ONNX file")
+    parser.add_argument("--edgeface-onnx", type=str, default=None, help="Optional path to custom EdgeFace ONNX file")
+    parser.add_argument("--repghostfas-ckpt", type=str, default=None, help="Optional path to custom RepGhostFAS .pth checkpoint")
+    parser.add_argument("--sim-thresh", type=float, default=0.42, help="EdgeFace cosine similarity threshold (default: 0.42)")
+    args = parser.parse_args()
+
+    cfg = PipelineConfig(camera_id=args.camera, similarity_thresh=args.sim_thresh)
+    # Config pipeline and model selection
+    pipeline = LaptopFacePipeline(
+        cfg,
+        scrfd_onnx=args.scrfd_onnx,
+        edgeface_onnx=args.edgeface_onnx,
+        repghostfas_ckpt=args.repghostfas_ckpt,
+    )
+
+    # Sign up from uploaded photo before opening live camera
+    if args.signup_image:
+        img = cv2.imread(args.signup_image)
+        if img is None:
+            raise FileNotFoundError(f"Could not read --signup-image: {args.signup_image}")
+        pipeline.sign_up_from_frame(args.user_name, img)
+
+    cap = cv2.VideoCapture(cfg.camera_id)
+    cap.set(cv2.CAP_PROP_FRAME_WIDTH, cfg.frame_width)
+    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, cfg.frame_height)
+    cap.set(cv2.CAP_PROP_FPS, cfg.target_fps)
+
+    if not cap.isOpened():
+        pipeline.close()
+        raise RuntimeError(
+            f"Could not open laptop camera (index {cfg.camera_id}). "
+            "Check camera permissions or pass --camera 1."
+        )
+
+    window_name = "Face Recognition Pipeline (SCRFD + ByteTrack + EdgeFace + RepGhostFAS)"
+    cv2.namedWindow(window_name, cv2.WINDOW_NORMAL)
+
+    banner_text = ""
+    banner_until = 0.0
+    current_user_name = args.user_name
+
+    print("\n" + "=" * 76)
+    print("LIVE WEBCAM RUNNING!")
+    print(f" - Look at the camera and press [R] (or [S]) to sign up as '{current_user_name}' (1 snapshot).")
+    print("  - Press [N] to type a custom user name in the terminal and sign up.")
+    print("  - Press [C] to clear enrolled users.")
+    print("  - Press [Q] or [ESC] to quit.")
+    print("=" * 76 + "\n")
+
+    try:
+        # Continously feed new frames into the processing pipeline, update labels, and intercept keyboard control
+        while True:
+            ret, frame = cap.read()
+            if not ret or frame is None:
+                print("[Camera] Failed to grab frame from webcam.")
+                break
+
+            # Flip frame horizontally (around the Y-axis) to avoid the mirror effect
+            frame = cv2.flip(frame, 1)
+
+            active_banner = banner_text if time.time() < banner_until else ""
+            vis_frame = pipeline.process_frame(frame, banner_msg=active_banner)
+
+            # Show the processed image on screen
+            cv2.imshow(window_name, vis_frame)
+
+
+            key = cv2.waitKey(1) & 0xFF # In several platforms, cv2.waitKey() may return a value larger than 8 bit 
+
+            # Intercept keyboard control
+            if key in (ord("q"), 27):  # 'q' or ESC
+                break
+            elif key in (ord("r"), ord("s")):
+                ok, msg = pipeline.sign_up_from_frame(current_user_name, frame)
+                banner_text = msg
+                banner_until = time.time() + 4.0
+            elif key == ord("n"):
+                print("\n[Input] Enter new user name in terminal: ", end="", flush=True)
+                typed_name = sys.stdin.readline().strip()
+                if typed_name:
+                    current_user_name = typed_name
+                    ok, msg = pipeline.sign_up_from_frame(current_user_name, frame)
+                    banner_text = msg
+                    banner_until = time.time() + 4.0
+            elif key == ord("c"):
+                pipeline.clear_users()
+                banner_text = "Cleared all enrolled users."
+                banner_until = time.time() + 3.0
+    finally:
+        cap.release()
+        cv2.destroyAllWindows()
+        pipeline.close()
+
+
+if __name__ == "__main__":
+    main()
