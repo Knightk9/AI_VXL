@@ -19,7 +19,7 @@ DRIVE_DIR="${DRIVE_DIR:-/content/drive/MyDrive/HUST/AI_VXL/FacePipeline_Colab}"
 WORK_DIR="/content"
 OUT_WEIGHTS="${DRIVE_DIR}/weights"
 
-FAS_EPOCHS="${FAS_EPOCHS:-20}"
+FAS_EPOCHS="${FAS_EPOCHS:-30}"
 EF_EPOCHS="${EF_EPOCHS:-15}"
 BATCH_SIZE="${BATCH_SIZE:-32}"
 
@@ -27,7 +27,7 @@ echo "======================================================================"
 echo "[1/5] Checking GPU & Installing Dependencies (incl. onnxscript)"
 echo "======================================================================"
 nvidia-smi --query-gpu=name,memory.total --format=csv,noheader || true
-pip install -q timm onnx onnxscript onnxruntime-gpu opencv-python-headless
+pip install -q timm onnx onnxscript onnxruntime opencv-python-headless
 
 echo ""
 echo "======================================================================"
@@ -42,7 +42,7 @@ mkdir -p "${OUT_WEIGHTS}/repghostfas" "${OUT_WEIGHTS}/edgeface"
 
 echo ""
 echo "======================================================================"
-echo "[3/5] Fine-Tuning RepGhostFAS (${FAS_EPOCHS} epochs) -> Saving to Drive"
+echo "[3/5] Fine-Tuning RepGhostFAS (${FAS_EPOCHS} epochs, 6-ch dual-scale) -> Saving to Drive"
 echo "======================================================================"
 python3 "${WORK_DIR}/train_repghostfas.py" \
   --train-manifest "${WORK_DIR}/dataset_root/04_manifests/train_fas.json" \
@@ -50,7 +50,10 @@ python3 "${WORK_DIR}/train_repghostfas.py" \
   --out-dir        "${OUT_WEIGHTS}/repghostfas" \
   --epochs         "${FAS_EPOCHS}" \
   --batch-size     "${BATCH_SIZE}" \
-  --lr             3e-4
+  --lr             3e-4 \
+  --samples-per-epoch 1800 \
+  --local-ratio    0.30 \
+  --in-chans       6
 
 echo ""
 echo "======================================================================"
@@ -62,7 +65,9 @@ python3 "${WORK_DIR}/train_edgeface.py" \
   --out-dir        "${OUT_WEIGHTS}/edgeface" \
   --epochs         "${EF_EPOCHS}" \
   --batch-size     "${BATCH_SIZE}" \
-  --lr             1e-4
+  --lr             8e-5 \
+  --samples-per-epoch 1600 \
+  --local-ratio    0.30
 
 echo ""
 echo "======================================================================"
@@ -70,5 +75,5 @@ echo "[5/5] Verifying Exported Weights on Google Drive"
 echo "======================================================================"
 ls -lh "${OUT_WEIGHTS}/repghostfas/" "${OUT_WEIGHTS}/edgeface/"
 echo ""
-echo "[Done] Download 'edgeface_finetuned.onnx' and 'repghostfas_finetuned.pth'"
-echo "       into ./weights/ on your laptop, then run: ./03_benchmark_and_report.sh all"
+echo "[Done] Download 'edgeface_finetuned.{pth,onnx}' and 'repghostfas_finetuned.{pth,onnx}'"
+echo "       into ./weights/ on your laptop, then run: ./03_benchmark_and_report.bash all"

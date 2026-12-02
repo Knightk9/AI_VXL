@@ -545,13 +545,15 @@ class RepGhostFAS(nn.Module if TORCH_AVAILABLE else object):
                 inp = self.custom_ort_session.get_inputs()[0]
                 self.custom_input_name = inp.name
                 self.custom_output_name = self.custom_ort_session.get_outputs()[0].name
-                h = inp.shape[2] if isinstance(inp.shape[2], int) else 112
-                w = inp.shape[3] if isinstance(inp.shape[3], int) else 112
+                c = inp.shape[1] if (len(inp.shape) > 1 and isinstance(inp.shape[1], int)) else 3
+                h = inp.shape[2] if (len(inp.shape) > 2 and isinstance(inp.shape[2], int)) else 112
+                w = inp.shape[3] if (len(inp.shape) > 3 and isinstance(inp.shape[3], int)) else 112
+                self.custom_in_chans = int(c)
                 self.input_hw = (int(h), int(w))
                 self.custom_onnx_loaded = True
                 print(
                     f"[RepGhostFAS] Loaded custom ONNX '{os.path.basename(custom_fas_ckpt)}' "
-                    f"({self.input_hw[1]}x{self.input_hw[0]}) on {providers[0]}"
+                    f"({self.custom_in_chans}x{self.input_hw[1]}x{self.input_hw[0]}) on {providers[0]}"
                 )
                 return
 
@@ -559,18 +561,34 @@ class RepGhostFAS(nn.Module if TORCH_AVAILABLE else object):
                 raise ImportError("PyTorch and timm are required to load a .pth RepGhostFAS checkpoint.")
 
             self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+            raw_ckpt = torch.load(custom_fas_ckpt, map_location=self.device)
+            if isinstance(raw_ckpt, dict) and "state_dict" in raw_ckpt:
+                state = raw_ckpt["state_dict"]
+                in_chans = int(raw_ckpt.get("in_chans", 3))
+                in_size = int(raw_ckpt.get("input_size", 112))
+            else:
+                state = raw_ckpt
+                conv_w = state.get("conv_stem.weight") if isinstance(state, dict) else None
+                in_chans = int(conv_w.shape[1]) if conv_w is not None else 3
+                in_size = 112
+
+            self.custom_in_chans = in_chans
+            self.input_hw = (in_size, in_size)
             self.torch_model = timm.create_model(
                 "repghostnet_050.in1k",
                 pretrained=False,
                 num_classes=2,
+                in_chans=self.custom_in_chans,
             ).to(self.device)
-            state = torch.load(custom_fas_ckpt, map_location=self.device)
             self.torch_model.load_state_dict(state, strict=True)
             self.torch_model.eval()
             if hasattr(timm.utils, "reparameterize_model"):
                 self.torch_model = timm.utils.reparameterize_model(self.torch_model)
             self.custom_ckpt_loaded = True
-            print(f"[RepGhostFAS] Loaded custom RepGhostFAS .pth (re-parameterized) on {self.device}: {custom_fas_ckpt}")
+            print(
+                f"[RepGhostFAS] Loaded custom RepGhostFAS .pth (in_chans={self.custom_in_chans}, "
+                f"re-parameterized) on {self.device}: {custom_fas_ckpt}"
+            )
             return
 
         # Pretrained ONNX fallback (MiniFASNetV2.onnx) when no custom checkpoint is provided
@@ -599,7 +617,50 @@ class RepGhostFAS(nn.Module if TORCH_AVAILABLE else object):
         crop = frame_bgr[ny1 : ny2 + 1, nx1 : nx2 + 1]
         if crop.size == 0:
             return np.zeros((out_hw[0], out_hw[1], 3), dtype=np.uint8)
-        return cv2.resize(crop, (out_hw[1], out_hw[0]), interpolation=cv2.INTER_LINEAR)
+        interp = cv2.INTER_AREA if (crop.shape[0] > out_hw[0] or crop.shape[1] > out_hw[1]) else cv2.INTER_LINEAR
+        return cv2.resize(crop, (out_hw[1], out_hw[0]), interpolation=interp)
+
+    def _crop_native_patch(self, frame_bgr: np.ndarray, bbox: np.ndarray, out_hw: Tuple[int, int]) -> np.ndarray:
+        """Extracts an unresized 1:1 native-pixel patch around face center (matches `train_repghostfas.py`)."""
+        if frame_bgr is None or frame_bgr.size == 0:
+            return np.zeros((out_hw[0], out_hw[1], 3), dtype=np.uint8)
+
+        src_h, src_w = frame_bgr.shape[:2]
+        x1, y1, x2, y2 = [float(v) for v in bbox[:4]]
+        cx, cy = 0.5 * (x1 + x2), 0.5 * (y1 + y2)
+
+        out_h, out_w = int(out_hw[0]), int(out_hw[1])
+        img = frame_bgr
+        if src_h < out_h or src_w < out_w:
+            pad_y = max(0, out_h - src_h)
+            pad_x = max(0, out_w - src_w)
+            top = pad_y // 2
+            bottom = pad_y - top
+            left = pad_x // 2
+            right = pad_x - left
+            img = cv2.copyMakeBorder(img, top, bottom, left, right, cv2.BORDER_REFLECT_101)
+            cx += left
+            cy += top
+            src_h, src_w = img.shape[:2]
+
+        px1 = max(0, min(src_w - out_w, int(round(cx - 0.5 * out_w))))
+        py1 = max(0, min(src_h - out_h, int(round(cy - 0.5 * out_h))))
+        return img[py1 : py1 + out_h, px1 : px1 + out_w]
+
+    def _build_input_blob(
+        self, frame_bgr: np.ndarray, bbox: np.ndarray, out_hw: Tuple[int, int], in_chans: int
+    ) -> np.ndarray:
+        ctx_bgr = self._crop_with_scale(frame_bgr, bbox, out_hw)
+        ctx_rgb = cv2.cvtColor(ctx_bgr, cv2.COLOR_BGR2RGB).astype(np.float32) / 255.0
+        ctx_chw = np.transpose(ctx_rgb, (2, 0, 1))
+        if in_chans == 6:
+            nat_bgr = self._crop_native_patch(frame_bgr, bbox, out_hw)
+            nat_rgb = cv2.cvtColor(nat_bgr, cv2.COLOR_BGR2RGB).astype(np.float32) / 255.0
+            nat_chw = np.transpose(nat_rgb, (2, 0, 1))
+            blob = np.concatenate([ctx_chw, nat_chw], axis=0)[None, ...]
+        else:
+            blob = ctx_chw[None, ...]
+        return blob.astype(np.float32, copy=False)
 
     def check_liveness(self, frame_bgr: np.ndarray, bbox: np.ndarray) -> Tuple[bool, float]:
         """
@@ -607,9 +668,8 @@ class RepGhostFAS(nn.Module if TORCH_AVAILABLE else object):
         Uses custom RepGhostFAS (.onnx or .pth) if provided, otherwise uses MiniFASNetV2.onnx.
         """
         if self.custom_onnx_loaded and self.custom_ort_session is not None:
-            patch = self._crop_with_scale(frame_bgr, bbox, self.input_hw)
-            rgb = cv2.cvtColor(patch, cv2.COLOR_BGR2RGB).astype(np.float32) / 255.0
-            blob = np.transpose(rgb, (2, 0, 1))[None, ...]
+            in_chans = getattr(self, "custom_in_chans", 3)
+            blob = self._build_input_blob(frame_bgr, bbox, self.input_hw, in_chans)
             logits = self.custom_ort_session.run([self.custom_output_name], {self.custom_input_name: blob})[0]
             exp_logits = np.exp(logits - np.max(logits, axis=1, keepdims=True))
             probs = exp_logits / np.sum(exp_logits, axis=1, keepdims=True)
@@ -617,9 +677,9 @@ class RepGhostFAS(nn.Module if TORCH_AVAILABLE else object):
             return real_prob >= self.config.liveness_thresh, round(real_prob, 3)
 
         if self.custom_ckpt_loaded and self.torch_model is not None:
-            patch = self._crop_with_scale(frame_bgr, bbox, (112, 112))
-            rgb = cv2.cvtColor(patch, cv2.COLOR_BGR2RGB).astype(np.float32) / 255.0
-            tensor = torch.from_numpy(rgb).permute(2, 0, 1).unsqueeze(0).to(self.device)
+            in_chans = getattr(self, "custom_in_chans", 3)
+            blob = self._build_input_blob(frame_bgr, bbox, self.input_hw, in_chans)
+            tensor = torch.from_numpy(blob).to(self.device)
             with torch.inference_mode():
                 logits = self.torch_model(tensor)
                 probs = F.softmax(logits, dim=1)

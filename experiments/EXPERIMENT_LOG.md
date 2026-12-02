@@ -42,5 +42,7 @@ Six root-cause bugs explained why `test_baseline_report.md` and `test_after_fine
 | `exp02a` | `det_2.5g` + lowlight fallback + ROI CLAHE + Flip-TTA | 0.9673 | 0.0352 | 94.0% | 1.44% | 9.23% | 98.46% | 7.24% | 72.50% | 10.22% | 41.36% | 89.39% | 98.85% | 99.26% |
 | `exp02b` | Ablation: `det_2.5g` + lowlight fallback + SynthMask (regressed FPIR!) | 0.9673 | 0.0352 | 94.0% | 5.19% | 4.62% | 98.46% | 5.91% | 72.50% | 10.22% | 41.36% | 93.94% | 95.40% | 97.78% |
 | `exp02c` | **Locked zero-train**: `det_2.5g` + lowlight fallback (no CLAHE/FlipTTA/SynthMask) + clean `fas_pub` EER isolation | 0.9673 | 0.0352 | 94.0% | 1.44% | 4.62% | 100.00% | 5.91% | 72.50% | 10.22% | 41.36% | 93.94% | 98.85% | 99.26% |
-| `exp03` | Fine-tuned RepGhostFAS (`repghostfas_finetuned.onnx`) | TBD | TBD | TBD | TBD | TBD | TBD | TBD | TBD | TBD | TBD | TBD | TBD | TBD |
-| `exp04` | Fine-tuned EdgeFace (`edgeface_finetuned.onnx`) | TBD | TBD | TBD | TBD | TBD | TBD | TBD | TBD | TBD | TBD | TBD | TBD | TBD |
+| `exp03` | Fine-tuned 3-ch RepGhostFAS (shard-0 CelebA, 25 ep) | 0.9673 | 0.0352 | 94.0% | 1.44% | 4.62% | 100.00% | 5.91% | 43.33% | 3.76% | 23.55% | 93.94% | 98.56% | 100.00% |
+| `exp03b` | Multi-shard CelebA-Spoof + 3-ch RepGhostFAS (30 ep) | 0.9780 | 0.0357 | 93.9% | 1.06% | 4.62% | 100.00% | 5.75% | 40.97% | 1.85% | 21.41% | 93.94% | 99.21% | 98.11% |
+| `exp03c` | Dual-scale 6-ch RepGhostFAS (2.7x INTER_AREA + 1:1 native, HSV jitter, bezel-free aug, 30 ep) | 0.9780 | 0.0357 | 93.9% | 1.06% | 4.62% | 100.00% | 5.75% | 27.08% | 3.70% | 15.39% | 89.39% | 98.94% | 98.11% |
+| `exp03d+exp04` | **Colab T4 Combined**: hard-mined VGA/high-sat `fas_pub` + 6-ch `RepGhostFAS` (30 ep) + `EdgeFace` CosFace (15 ep) | **0.9780** | **0.0357** | **93.9%** | **0.53%** | **0.00%** | **100.00%** | **0.85%** | 13.89% (`0.0%` local, `0.0%` 450x600) | 6.02% (`3.03%` local) | 9.95% | **93.94%** | **99.47%** | **100.00%** |

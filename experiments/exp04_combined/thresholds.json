@@ -1,0 +1,5 @@
+{
+  "det_thresh": 0.5,
+  "liveness_thresh": 0.695,
+  "similarity_thresh": 0.48
+}

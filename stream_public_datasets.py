@@ -36,6 +36,7 @@ import re
 import io
 import sys
 import json
+import time
 import hashlib
 import random
 import shutil
@@ -283,108 +284,165 @@ def download_celeba_spoof_fullframe(
     }
 
     split_plan = [
-        ("train", train_real, train_spoof),
-        ("val", val_real, val_spoof),
-        ("test", test_real, test_spoof),
+        ("train", train_real, train_spoof, 18, 36),
+        ("val", val_real, val_spoof, 5, 24),
+        ("test", test_real, test_spoof, 6, 28),
     ]
 
     meta_records = []
     totals = {}
+    rng = random.Random(42)
 
-    for split_name, max_r, max_s in split_plan:
+    for split_name, max_r, max_s, target_shards, per_shard_cap in split_plan:
         live_dir = os.path.join(fas_root, split_name, "live")
         spoof_dir = os.path.join(fas_root, split_name, "spoof")
         os.makedirs(live_dir, exist_ok=True)
         os.makedirs(spoof_dir, exist_ok=True)
 
-        n_real, n_spoof = 0, 0
-        shards = split_shards[split_name]
-        print(f"  [CelebA-Spoof {split_name}] Target: {max_r} live + {max_s} spoof across {len(shards)} shard(s)...")
+        existing_live = sorted(fn for fn in os.listdir(live_dir) if fn.lower().endswith((".jpg", ".jpeg", ".png")))
+        existing_spoof = sorted(fn for fn in os.listdir(spoof_dir) if fn.lower().endswith((".jpg", ".jpeg", ".png")))
+        if len(existing_live) >= max_r and len(existing_spoof) >= max_s:
+            print(f"  [CelebA-Spoof {split_name}] Already complete on disk ({len(existing_live)} live + {len(existing_spoof)} spoof) — skipping.")
+            totals[split_name] = {"live": len(existing_live), "spoof": len(existing_spoof)}
+            continue
 
-        for shard in shards:
+        # Clean any partial split so spaced sampling stays uniform across shards
+        for fn in existing_live:
+            os.remove(os.path.join(live_dir, fn))
+        for fn in existing_spoof:
+            os.remove(os.path.join(spoof_dir, fn))
+
+        n_real, n_spoof = 0, 0
+        all_split_shards = split_shards[split_name]
+        if len(all_split_shards) > target_shards:
+            spaced_idx = sorted(set(
+                int(round(x)) for x in np.linspace(0, len(all_split_shards) - 1, target_shards)
+            ))
+            # Append remaining shards as fallback only if spaced pass doesn't reach max_r/max_s
+            remaining_idx = [idx for idx in range(len(all_split_shards)) if idx not in spaced_idx]
+            rng.shuffle(remaining_idx)
+            ordered_shards = [all_split_shards[idx] for idx in (spaced_idx + remaining_idx)]
+        else:
+            ordered_shards = list(all_split_shards)
+
+        print(
+            f"  [CelebA-Spoof {split_name}] Target: {max_r} live + {max_s} spoof "
+            f"(multi-shard spaced sampling across {min(len(ordered_shards), target_shards)}/{len(all_split_shards)} shards, cap={per_shard_cap}/class/shard)..."
+        )
+
+        for shard_pos, shard in enumerate(ordered_shards):
             if n_real >= max_r and n_spoof >= max_s:
                 break
+            shard_r, shard_s = 0, 0
+            # Relax per-shard cap only if we enter fallback shards
+            eff_cap = per_shard_cap if shard_pos < target_shards else max(max_r, max_s)
+
             hf_path = f"datasets/{hf_repo}/{shard}"
-            with fs.open(hf_path, "rb") as f:
-                pf = pq.ParquetFile(f)
-                for rg_idx in range(pf.metadata.num_row_groups):
-                    if n_real >= max_r and n_spoof >= max_s:
-                        break
-                    need_live = n_real < max_r
-                    need_spoof = n_spoof < max_s
+            for attempt in range(1, 4):
+                try:
+                    with fs.open(hf_path, "rb") as f:
+                        pf = pq.ParquetFile(f)
+                        num_rgs = pf.metadata.num_row_groups
+                        rg_order = list(range(num_rgs))
+                        rng.shuffle(rg_order)
+                        # Inspect at most 2 random row groups per shard on the main pass, 3 on fallback
+                        rg_limit = 2 if shard_pos < target_shards else 3
+                        if len(rg_order) > rg_limit:
+                            rg_order = rg_order[:rg_limit]
 
-                    # Read tiny metadata columns first so we never download image bytes unnecessarily
-                    rg_meta = pf.read_row_group(rg_idx, columns=["Class", "Bbox"])
-                    cls_list = rg_meta["Class"].to_pylist()
-                    bbox_list = rg_meta["Bbox"].to_pylist()
+                        for rg_idx in rg_order:
+                            if (n_real >= max_r and n_spoof >= max_s) or (shard_r >= eff_cap and shard_s >= eff_cap):
+                                break
+                            need_live = (n_real < max_r) and (shard_r < eff_cap)
+                            need_spoof = (n_spoof < max_s) and (shard_s < eff_cap)
 
-                    want_indices = []
-                    for i, (cls_val, bbox) in enumerate(zip(cls_list, bbox_list)):
-                        c_low = str(cls_val).strip().lower()
-                        if c_low == "live" and not need_live:
-                            continue
-                        if c_low != "live" and not need_spoof:
-                            continue
-                        if not bbox or len(bbox) != 4:
-                            continue
-                        want_indices.append(i)
+                            # Read tiny metadata columns first so we never download image bytes unnecessarily
+                            rg_meta = pf.read_row_group(rg_idx, columns=["Class", "Bbox"])
+                            cls_list = rg_meta["Class"].to_pylist()
+                            bbox_list = rg_meta["Bbox"].to_pylist()
 
-                    if not want_indices:
-                        continue
+                            want_indices = []
+                            for i, (cls_val, bbox) in enumerate(zip(cls_list, bbox_list)):
+                                c_low = str(cls_val).strip().lower()
+                                if c_low == "live" and not need_live:
+                                    continue
+                                if c_low != "live" and not need_spoof:
+                                    continue
+                                if not bbox or len(bbox) != 4:
+                                    continue
+                                want_indices.append(i)
 
-                    rg_full = pf.read_row_group(rg_idx, columns=["Filepath", "Bbox", "Class"])
-                    fp_list = rg_full["Filepath"].to_pylist()
+                            if not want_indices:
+                                continue
+                            rng.shuffle(want_indices)
 
-                    for i in want_indices:
-                        if n_real >= max_r and n_spoof >= max_s:
-                            break
-                        c_low = str(cls_list[i]).strip().lower()
-                        is_live = (c_low == "live")
-                        if is_live and n_real >= max_r:
-                            continue
-                        if (not is_live) and n_spoof >= max_s:
-                            continue
+                            rg_full = pf.read_row_group(rg_idx, columns=["Filepath", "Bbox", "Class"])
+                            fp_list = rg_full["Filepath"].to_pylist()
 
-                        item = fp_list[i]
-                        raw_bytes = item.get("bytes") if isinstance(item, dict) else None
-                        if not raw_bytes:
-                            continue
-                        try:
-                            with Image.open(io.BytesIO(raw_bytes)) as im:
-                                img = im.convert("RGB")
-                        except Exception:
-                            continue
+                            for i in want_indices:
+                                if (n_real >= max_r and n_spoof >= max_s) or (shard_r >= eff_cap and shard_s >= eff_cap):
+                                    break
+                                c_low = str(cls_list[i]).strip().lower()
+                                is_live = (c_low == "live")
+                                if is_live and (n_real >= max_r or shard_r >= eff_cap):
+                                    continue
+                                if (not is_live) and (n_spoof >= max_s or shard_s >= eff_cap):
+                                    continue
 
-                        w, h = img.size
-                        if min(w, h) < 160:
-                            continue
-                        x1, y1, x2, y2 = bbox_list[i]
-                        bw, bh = float(x2 - x1), float(y2 - y1)
-                        if bw <= 20 or bh <= 20 or (bw / w) > 0.78 or (bh / h) > 0.78:
-                            continue
+                                item = fp_list[i]
+                                raw_bytes = item.get("bytes") if isinstance(item, dict) else None
+                                if not raw_bytes:
+                                    continue
+                                try:
+                                    with Image.open(io.BytesIO(raw_bytes)) as im:
+                                        img = im.convert("RGB")
+                                except Exception:
+                                    continue
 
-                        if is_live:
-                            n_real += 1
-                            fn = f"real_{n_real:05d}.jpg"
-                            rel_p = f"{split_name}/live/{fn}"
-                            img.save(os.path.join(live_dir, fn), quality=95)
-                        else:
-                            n_spoof += 1
-                            fn = f"spoof_{n_spoof:05d}.jpg"
-                            rel_p = f"{split_name}/spoof/{fn}"
-                            img.save(os.path.join(spoof_dir, fn), quality=95)
+                                w, h = img.size
+                                if min(w, h) < 160:
+                                    continue
+                                x1, y1, x2, y2 = bbox_list[i]
+                                bw, bh = float(x2 - x1), float(y2 - y1)
+                                if bw <= 20 or bh <= 20 or (bw / w) > 0.78 or (bh / h) > 0.78:
+                                    continue
 
-                        meta_records.append({
-                            "rel_path": rel_p,
-                            "split": split_name,
-                            "is_real": is_live,
-                            "class": c_low,
-                            "width": w,
-                            "height": h,
-                        })
+                                if is_live:
+                                    n_real += 1
+                                    shard_r += 1
+                                    fn = f"real_{n_real:05d}.jpg"
+                                    rel_p = f"{split_name}/live/{fn}"
+                                    img.save(os.path.join(live_dir, fn), quality=95)
+                                else:
+                                    n_spoof += 1
+                                    shard_s += 1
+                                    fn = f"spoof_{n_spoof:05d}.jpg"
+                                    rel_p = f"{split_name}/spoof/{fn}"
+                                    img.save(os.path.join(spoof_dir, fn), quality=95)
 
-                    if (n_real + n_spoof) > 0:
-                        print(f"    [{split_name}] rg {rg_idx + 1}/{pf.metadata.num_row_groups}: {n_real}/{max_r} live | {n_spoof}/{max_s} spoof")
+                                meta_records.append({
+                                    "rel_path": rel_p,
+                                    "split": split_name,
+                                    "is_real": is_live,
+                                    "class": c_low,
+                                    "width": w,
+                                    "height": h,
+                                    "shard": os.path.basename(shard),
+                                })
+                    break
+                except Exception as exc:
+                    if attempt < 3:
+                        wait_s = 5 * attempt
+                        print(f"    [WARN] {os.path.basename(shard)} attempt {attempt}/3 failed ({type(exc).__name__}); retrying in {wait_s}s...")
+                        time.sleep(wait_s)
+                    else:
+                        print(f"    [WARN] Skipping {os.path.basename(shard)} after 3 failures: {exc}")
+
+            if (shard_r + shard_s) > 0:
+                print(
+                    f"    [{split_name}] {os.path.basename(shard)} (+{shard_r}L/+{shard_s}S): "
+                    f"total {n_real}/{max_r} live | {n_spoof}/{max_s} spoof"
+                )
 
         totals[split_name] = {"live": n_real, "spoof": n_spoof}
 
@@ -397,6 +455,249 @@ def download_celeba_spoof_fullframe(
         }, f, indent=2)
 
     print(f"[Set 3 - CelebA-Spoof Full-Frame] Done! Totals: {totals} -> '{fas_root}'")
+
+
+def _next_numbered_index(folder: str, prefix: str) -> int:
+    best = 0
+    if not os.path.isdir(folder):
+        return 1
+    for fn in os.listdir(folder):
+        m = re.match(rf"^{re.escape(prefix)}(\d+)\.(?:jpg|jpeg|png)$", fn.lower())
+        if m:
+            best = max(best, int(m.group(1)))
+    return best + 1
+
+
+def _img_tiny_vec(img: Image.Image) -> np.ndarray:
+    arr = np.asarray(img.resize((16, 16), Image.BILINEAR), dtype=np.float32).reshape(-1)
+    norm = float(np.linalg.norm(arr))
+    return arr / (norm + 1e-6)
+
+
+def mine_hard_celeba_spoof_train_val(
+    root_dir: str,
+    add_train_spoof: int = 180,
+    add_train_live: int = 180,
+    add_val_spoof: int = 35,
+    add_val_live: int = 35,
+    hf_repo: str = "Ar4ikov/celebA_spoof",
+):
+    """
+    Appends authentic VGA (480x640 / 640x480) and high-saturation (HSV S >= 90) spoofs
+    plus matched live faces ONLY into `celeba_spoof/train` and `celeba_spoof/val` (never touches `test`).
+    Uses perceptual 16x16 cosine < 0.96 dedup to avoid near-duplicate video frames.
+    """
+    if not HF_PARQUET_AVAILABLE:
+        raise ImportError("Please install huggingface_hub and pyarrow: pip install huggingface_hub pyarrow")
+
+    fas_root = os.path.join(root_dir, "02_public_raw", "celeba_spoof")
+    token = os.environ.get("HF_TOKEN")
+    api = HfApi(token=token)
+    fs = HfFileSystem(token=token)
+
+    meta_path = os.path.join(fas_root, "metadata.json")
+    existing_items = []
+    if os.path.exists(meta_path):
+        try:
+            with open(meta_path, "r", encoding="utf-8") as f:
+                existing_items = json.load(f).get("items", [])
+        except Exception:
+            existing_items = []
+
+    print(f"\n[Mine Hard FAS] Listing train/valid Parquet shards in '{hf_repo}' (`test/` untouched)...")
+    all_files = sorted(f for f in api.list_repo_files(hf_repo, repo_type="dataset") if f.endswith(".parquet"))
+    split_shards = {
+        "train": [f for f in all_files if "data/train-" in f],
+        "val": [f for f in all_files if "data/valid-" in f],
+    }
+
+    rng = random.Random(1337)
+    plan = [
+        ("train", add_train_live, add_train_spoof, 18, 25),
+        ("val", add_val_live, add_val_spoof, 9, 8),
+    ]
+
+    for split_name, target_l, target_s, target_shards, per_shard_cap in plan:
+        live_dir = os.path.join(fas_root, split_name, "live")
+        spoof_dir = os.path.join(fas_root, split_name, "spoof")
+        os.makedirs(live_dir, exist_ok=True)
+        os.makedirs(spoof_dir, exist_ok=True)
+
+        # Seed dedup banks from existing split files
+        live_vecs: List[np.ndarray] = []
+        spoof_vecs: List[np.ndarray] = []
+        for d_path, vec_bank in ((live_dir, live_vecs), (spoof_dir, spoof_vecs)):
+            for fn in sorted(os.listdir(d_path)):
+                if not fn.lower().endswith((".jpg", ".jpeg", ".png")):
+                    continue
+                try:
+                    with Image.open(os.path.join(d_path, fn)) as im:
+                        vec_bank.append(_img_tiny_vec(im.convert("RGB")))
+                except Exception:
+                    pass
+
+        next_l = _next_numbered_index(live_dir, "real_")
+        next_s = _next_numbered_index(spoof_dir, "spoof_")
+        added_l, added_s = 0, 0
+
+        all_split_shards = split_shards[split_name]
+        if len(all_split_shards) > target_shards:
+            spaced_idx = sorted(set(
+                int(round(x)) for x in np.linspace(0, len(all_split_shards) - 1, target_shards)
+            ))
+            remaining_idx = [idx for idx in range(len(all_split_shards)) if idx not in spaced_idx]
+            rng.shuffle(remaining_idx)
+            ordered_shards = [all_split_shards[idx] for idx in (spaced_idx + remaining_idx)]
+        else:
+            ordered_shards = list(all_split_shards)
+            rng.shuffle(ordered_shards)
+
+        print(
+            f"  [Mine {split_name}] Existing: {len(live_vecs)}L + {len(spoof_vecs)}S | "
+            f"Mining +{target_l}L / +{target_s} hard-S across {len(ordered_shards)} shards (dedup cos<0.96)..."
+        )
+
+        for shard_pos, shard in enumerate(ordered_shards):
+            if added_l >= target_l and added_s >= target_s:
+                break
+            shard_l, shard_s = 0, 0
+            eff_cap = per_shard_cap if shard_pos < len(all_split_shards) else max(target_l, target_s)
+            hf_path = f"datasets/{hf_repo}/{shard}"
+
+            for attempt in range(1, 4):
+                try:
+                    with fs.open(hf_path, "rb") as f:
+                        pf = pq.ParquetFile(f)
+                        rg_order = list(range(pf.metadata.num_row_groups))
+                        rng.shuffle(rg_order)
+                        rg_order = rg_order[:8]
+
+                        for rg_idx in rg_order:
+                            if (added_l >= target_l and added_s >= target_s) or (shard_l >= eff_cap and shard_s >= eff_cap):
+                                break
+                            need_l = (added_l < target_l) and (shard_l < eff_cap)
+                            need_s = (added_s < target_s) and (shard_s < eff_cap)
+
+                            rg_meta = pf.read_row_group(rg_idx, columns=["Class", "Bbox"])
+                            cls_list = rg_meta["Class"].to_pylist()
+                            bbox_list = rg_meta["Bbox"].to_pylist()
+
+                            want_indices = []
+                            for i, (cls_val, bbox) in enumerate(zip(cls_list, bbox_list)):
+                                c_low = str(cls_val).strip().lower()
+                                if c_low == "live" and not need_l:
+                                    continue
+                                if c_low != "live" and not need_s:
+                                    continue
+                                if not bbox or len(bbox) != 4:
+                                    continue
+                                want_indices.append(i)
+                            if not want_indices:
+                                continue
+                            rng.shuffle(want_indices)
+
+                            rg_full = pf.read_row_group(rg_idx, columns=["Filepath", "Bbox", "Class"])
+                            fp_list = rg_full["Filepath"].to_pylist()
+
+                            for i in want_indices:
+                                if (added_l >= target_l and added_s >= target_s) or (shard_l >= eff_cap and shard_s >= eff_cap):
+                                    break
+                                c_low = str(cls_list[i]).strip().lower()
+                                is_live = (c_low == "live")
+                                if is_live and (added_l >= target_l or shard_l >= eff_cap):
+                                    continue
+                                if (not is_live) and (added_s >= target_s or shard_s >= eff_cap):
+                                    continue
+
+                                item = fp_list[i]
+                                raw_bytes = item.get("bytes") if isinstance(item, dict) else None
+                                if not raw_bytes:
+                                    continue
+                                try:
+                                    with Image.open(io.BytesIO(raw_bytes)) as im:
+                                        img = im.convert("RGB")
+                                except Exception:
+                                    continue
+
+                                w, h = img.size
+                                if min(w, h) < 160:
+                                    continue
+                                x1, y1, x2, y2 = bbox_list[i]
+                                bw, bh = float(x2 - x1), float(y2 - y1)
+                                if bw <= 20 or bh <= 20 or (bw / w) > 0.78 or (bh / h) > 0.78:
+                                    continue
+
+                                if not is_live:
+                                    is_vga = (w, h) in ((480, 640), (640, 480))
+                                    sat = float(cv2.cvtColor(np.asarray(img), cv2.COLOR_RGB2HSV)[:, :, 1].mean())
+                                    if (not is_vga) and (sat < 90.0):
+                                        continue
+
+                                vec = _img_tiny_vec(img)
+                                bank = live_vecs if is_live else spoof_vecs
+                                if bank:
+                                    max_sim = float(np.max(np.dot(np.asarray(bank), vec)))
+                                    if max_sim >= 0.96:
+                                        continue
+
+                                bank.append(vec)
+                                if is_live:
+                                    fn = f"real_{next_l:05d}.jpg"
+                                    next_l += 1
+                                    added_l += 1
+                                    shard_l += 1
+                                    rel_p = f"{split_name}/live/{fn}"
+                                    img.save(os.path.join(live_dir, fn), quality=95)
+                                else:
+                                    fn = f"spoof_{next_s:05d}.jpg"
+                                    next_s += 1
+                                    added_s += 1
+                                    shard_s += 1
+                                    rel_p = f"{split_name}/spoof/{fn}"
+                                    img.save(os.path.join(spoof_dir, fn), quality=95)
+
+                                existing_items.append({
+                                    "rel_path": rel_p,
+                                    "split": split_name,
+                                    "is_real": is_live,
+                                    "class": c_low,
+                                    "width": w,
+                                    "height": h,
+                                    "shard": os.path.basename(shard),
+                                    "hard_mined": True,
+                                })
+                    break
+                except Exception as exc:
+                    if attempt < 3:
+                        wait_s = 5 * attempt
+                        print(f"    [WARN] {os.path.basename(shard)} attempt {attempt}/3 failed ({type(exc).__name__}); retrying in {wait_s}s...")
+                        time.sleep(wait_s)
+                    else:
+                        print(f"    [WARN] Skipping {os.path.basename(shard)} after 3 failures: {exc}")
+
+            if (shard_l + shard_s) > 0:
+                print(
+                    f"    [Mine {split_name}] {os.path.basename(shard)} (+{shard_l}L/+{shard_s}S): "
+                    f"added {added_l}/{target_l} live | {added_s}/{target_s} hard spoof"
+                )
+
+    totals = {}
+    for sp in ("train", "val", "test"):
+        ld = os.path.join(fas_root, sp, "live")
+        sd = os.path.join(fas_root, sp, "spoof")
+        totals[sp] = {
+            "live": len([f for f in os.listdir(ld) if f.lower().endswith((".jpg", ".jpeg", ".png"))]) if os.path.isdir(ld) else 0,
+            "spoof": len([f for f in os.listdir(sd) if f.lower().endswith((".jpg", ".jpeg", ".png"))]) if os.path.isdir(sd) else 0,
+        }
+
+    with open(meta_path, "w", encoding="utf-8") as f:
+        json.dump({
+            "source": hf_repo,
+            "splits": totals,
+            "num_items": len(existing_items),
+            "items": existing_items,
+        }, f, indent=2)
+    print(f"[Mine Hard FAS] Done! Updated totals (`test` untouched): {totals}")
 
 
 # ==============================================================================
@@ -415,6 +716,7 @@ def main():
     parser.add_argument("--masked-per-person", type=int, default=6, help="Max images per masked identity (default: 6)")
     parser.add_argument("--fas-real", type=int, default=400, help="Number of live train CelebA-Spoof images (default: 400)")
     parser.add_argument("--fas-spoof", type=int, default=400, help="Number of spoof train CelebA-Spoof images (default: 400)")
+    parser.add_argument("--mine-hard-fas", action="store_true", help="Append VGA + high-saturation hard spoofs & matched lives to train/val only")
     args = parser.parse_args()
 
     if args.only in ("all", "lfw"):
@@ -426,15 +728,20 @@ def main():
             masked_per_person=args.masked_per_person,
         )
     if args.only in ("all", "fas"):
-        download_celeba_spoof_fullframe(
-            args.root,
-            train_real=args.fas_real,
-            train_spoof=args.fas_spoof,
-            val_real=max(80, args.fas_real // 5),
-            val_spoof=max(80, args.fas_spoof // 5),
-            test_real=max(120, (args.fas_real * 3) // 10),
-            test_spoof=max(120, (args.fas_spoof * 3) // 10),
-        )
+        if args.mine_hard_fas and os.path.isdir(os.path.join(args.root, "02_public_raw", "celeba_spoof", "test", "spoof")):
+            mine_hard_celeba_spoof_train_val(args.root)
+        else:
+            download_celeba_spoof_fullframe(
+                args.root,
+                train_real=args.fas_real,
+                train_spoof=args.fas_spoof,
+                val_real=max(100, args.fas_real // 5),
+                val_spoof=max(100, args.fas_spoof // 5),
+                test_real=max(120, (args.fas_real * 3) // 10),
+                test_spoof=max(120, (args.fas_spoof * 3) // 10),
+            )
+            if args.mine_hard_fas:
+                mine_hard_celeba_spoof_train_val(args.root)
 
     print("\n" + "=" * 76)
     print("ALL 3 PUBLIC SETS READY IN 02_public_raw/ (LOW RAM, ZERO RATE LIMITS!)")
