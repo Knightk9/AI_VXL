@@ -93,16 +93,16 @@ class PipelineConfig:
     # ByteTrack thresholds
     track_high_thresh: float = 0.50
     track_low_thresh: float = 0.15
-    new_track_thresh: float = 0.55
+    new_track_thresh: float = 0.50
     match_iou_thresh: float = 0.30
     max_frames_lost: int = 30  # 1.0 second at 30 FPS
 
     # EdgeFace recognition configuration
     aligned_size: Tuple[int, int] = (112, 112)
-    similarity_thresh: float = 0.42  # Cosine similarity threshold for EdgeFace-XS (gamma=0.6)
+    similarity_thresh: float = 0.48  # Calibrated threshold for fine-tuned EdgeFace-XS
 
     # Anti-Spoofing configuration
-    liveness_thresh: float = 0.55
+    liveness_thresh: float = 0.695   # Calibrated threshold for fine-tuned 6-ch RepGhostFAS
     fas_crop_scale: float = 2.7
 
     # Zero-training / inference enhancement flags
@@ -719,6 +719,22 @@ class LaptopFacePipeline:
         Init models, variables, and start slow worker thread
         """
         self.cfg = config
+        if scrfd_onnx is None:
+            cand = os.path.join(config.weights_dir, "scrfd_2.5g_bnkps.onnx")
+            if os.path.exists(cand):
+                scrfd_onnx = cand
+        if edgeface_onnx is None:
+            cand = os.path.join(config.weights_dir, "edgeface_finetuned.onnx")
+            if os.path.exists(cand):
+                edgeface_onnx = cand
+        if repghostfas_ckpt is None:
+            cand_onnx = os.path.join(config.weights_dir, "repghostfas_finetuned.onnx")
+            cand_pth = os.path.join(config.weights_dir, "repghostfas_finetuned.pth")
+            if os.path.exists(cand_onnx):
+                repghostfas_ckpt = cand_onnx
+            elif os.path.exists(cand_pth):
+                repghostfas_ckpt = cand_pth
+
         self.detector = SCRFDDetector(config, custom_onnx_path=scrfd_onnx)
         self.aligner = FivePointAligner(output_size=config.aligned_size)
         self.tracker = ByteTracker(config)
@@ -982,13 +998,14 @@ def main():
     parser.add_argument("--edgeface-onnx", type=str, default=None, help="Optional path to custom EdgeFace ONNX file")
     parser.add_argument("--repghostfas-ckpt", type=str, default=None, help="Optional path to custom RepGhostFAS (.pth or .onnx) file")
     parser.add_argument("--det-thresh", type=float, default=0.50, help="SCRFD detection threshold (default: 0.50)")
-    parser.add_argument("--liveness-thresh", type=float, default=0.55, help="RepGhostFAS liveness threshold (default: 0.55)")
-    parser.add_argument("--sim-thresh", type=float, default=0.42, help="EdgeFace cosine similarity threshold (default: 0.42)")
+    parser.add_argument("--liveness-thresh", type=float, default=0.695, help="RepGhostFAS liveness threshold (default: 0.695)")
+    parser.add_argument("--sim-thresh", type=float, default=0.48, help="EdgeFace cosine similarity threshold (default: 0.48)")
     args = parser.parse_args()
 
     cfg = PipelineConfig(
         camera_id=args.camera,
         track_high_thresh=args.det_thresh,
+        new_track_thresh=args.det_thresh,
         liveness_thresh=args.liveness_thresh,
         similarity_thresh=args.sim_thresh,
     )

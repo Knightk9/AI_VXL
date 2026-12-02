@@ -19,8 +19,9 @@ MANIFEST_DIR="./dataset_root/04_manifests"
 VAL_MANIFEST="${MANIFEST_DIR}/val_manifest.json"
 TEST_MANIFEST="${MANIFEST_DIR}/test_manifest.json"
 
+SCRFD_ONNX="${SCRFD_ONNX:-./weights/scrfd_2.5g_bnkps.onnx}"
 EF_ONNX="${EF_ONNX:-./weights/edgeface_finetuned.onnx}"
-FAS_PTH="${FAS_PTH:-./weights/repghostfas_finetuned.pth}"
+FAS_CKPT="${FAS_CKPT:-./weights/repghostfas_finetuned.onnx}"
 
 if [[ ! -x "$PYTHON" ]]; then
   PYTHON="python3"
@@ -33,6 +34,7 @@ run_baseline() {
   "$PYTHON" benchmark_pipeline.py \
     --manifest "$VAL_MANIFEST" \
     --mode calibrate \
+    --scrfd-onnx "$SCRFD_ONNX" \
     --save-thresholds ./weights/calibrated_thresholds_baseline.json \
     --report ./val_baseline_report.md
 
@@ -43,14 +45,15 @@ run_baseline() {
   "$PYTHON" benchmark_pipeline.py \
     --manifest "$TEST_MANIFEST" \
     --mode evaluate \
+    --scrfd-onnx "$SCRFD_ONNX" \
     --load-thresholds ./weights/calibrated_thresholds_baseline.json \
     --report ./test_baseline_report.md
 }
 
 run_finetuned() {
-  if [[ ! -f "$EF_ONNX" || ! -f "$FAS_PTH" ]]; then
+  if [[ ! -f "$EF_ONNX" || ! -f "$FAS_CKPT" ]]; then
     echo "[Error] Fine-tuned weights not found!"
-    echo "        Expected: $EF_ONNX  and  $FAS_PTH"
+    echo "        Expected: $EF_ONNX  and  $FAS_CKPT"
     exit 1
   fi
 
@@ -60,8 +63,9 @@ run_finetuned() {
   "$PYTHON" benchmark_pipeline.py \
     --manifest "$VAL_MANIFEST" \
     --mode calibrate \
+    --scrfd-onnx "$SCRFD_ONNX" \
     --edgeface-onnx "$EF_ONNX" \
-    --repghostfas-ckpt "$FAS_PTH" \
+    --repghostfas-ckpt "$FAS_CKPT" \
     --save-thresholds ./weights/calibrated_thresholds_finetuned.json \
     --report ./val_after_finetune_report.md
 
@@ -73,8 +77,9 @@ run_finetuned() {
     --manifest "$TEST_MANIFEST" \
     --mode evaluate \
     --load-thresholds ./weights/calibrated_thresholds_finetuned.json \
+    --scrfd-onnx "$SCRFD_ONNX" \
     --edgeface-onnx "$EF_ONNX" \
-    --repghostfas-ckpt "$FAS_PTH" \
+    --repghostfas-ckpt "$FAS_CKPT" \
     --report ./test_after_finetune_report.md
 }
 

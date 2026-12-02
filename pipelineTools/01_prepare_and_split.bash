@@ -25,7 +25,7 @@ REVIEW_TARGET=""
 LOCAL_TRAIN=""
 LOCAL_VAL=""
 LOCAL_TEST=""
-LOCAL_WEIGHT="4.0"
+LOCAL_WEIGHT="6.0"
 SKIP_ZIP="false"
 
 while [[ $# -gt 0 ]]; do
