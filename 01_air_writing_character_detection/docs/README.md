@@ -13,16 +13,6 @@ Module nhận diện chữ số viết trên không theo thời gian thực qua 
 
 ---
 
-## 2. Cấu trúc thư mục
-
-```text
-air_writing_remake/
-├── air_writing.py              # Chương trình chính chạy Webcam & giao diện HUD
-├── requirements.txt            # Danh sách thư viện Python cần thiết
-├── README.md                   # Tài liệu hướng dẫn cài đặt và sử dụng
-├── hand_landmarker.task        # (Tự động tải về ở lần chạy đầu tiên)
-└── captured_digits_28x28/      # Thư mục lưu các ảnh 28x28 PNG đã chốt bằng phím R
-```
 
 ---
 
