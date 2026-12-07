@@ -1,0 +1,5 @@
+/home/khanh/Programming/AI_VXL/AI/cpp/build/CMakeFiles/face_recognition_module.dir
+/home/khanh/Programming/AI_VXL/AI/cpp/build/CMakeFiles/face_pipeline.dir
+/home/khanh/Programming/AI_VXL/AI/cpp/build/CMakeFiles/test_module.dir
+/home/khanh/Programming/AI_VXL/AI/cpp/build/CMakeFiles/edit_cache.dir
+/home/khanh/Programming/AI_VXL/AI/cpp/build/CMakeFiles/rebuild_cache.dir
