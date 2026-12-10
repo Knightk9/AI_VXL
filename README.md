@@ -31,10 +31,16 @@ Cài đặt các thư viện cần thiết từ [requirements.txt](requirements.
 pip install -r requirements.txt
 ```
 
-Chạy chương trình tích hợp [main.py](main.py) (nạp `air_writing.py` và `model/models/digit_cnn.pth`):
-- **Chế độ thời gian thực (mặc định):** Vẽ qua webcam và nhấn `R` để nhận diện ngay.
+Chạy chương trình tích hợp [main.py](main.py) (nạp `Air_Writting/src/air_writing.py` và `Digit_detection/models/digit_cnn.pth`):
+- **Chế độ thời gian thực (mặc định, cửa sổ 80% màn hình):** Vẽ qua webcam và nhấn `R` để nhận diện ngay.
   ```bash
   python main.py
+  ```
+  Tùy chọn kích thước cửa sổ:
+  ```bash
+  python main.py --window fullscreen   # Toàn màn hình
+  python main.py --window 80%          # 80% màn hình (mặc định)
+  python main.py --window normal       # Kích thước gốc của webcam
   ```
 - **Chế độ tuần tự:** Chạy `air_writing.main()` trước (nhấn `R` để lưu ảnh `28x28`, nhấn `Q` để thoát), sau đó tự động nhận diện các ảnh vừa lưu.
   ```bash

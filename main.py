@@ -28,9 +28,9 @@ from mediapipe.tasks import python as mp_python
 from mediapipe.tasks.python import vision
 
 PROJECT_ROOT = Path(__file__).resolve().parent
-AIR_WRITING_PATH = PROJECT_ROOT / "01_air_writing_character_detection" / "src" / "air_writing.py"
-MODEL_SRC_DIR = PROJECT_ROOT / "model" / "src"
-DEFAULT_CHECKPOINT_PATH = PROJECT_ROOT / "model" / "models" / "digit_cnn.pth"
+AIR_WRITING_PATH = PROJECT_ROOT / "Air_Writting" / "src" / "air_writing.py"
+MODEL_SRC_DIR = PROJECT_ROOT / "Digit_detection" / "src"
+DEFAULT_CHECKPOINT_PATH = PROJECT_ROOT / "Digit_detection" / "models" / "digit_cnn.pth"
 
 
 def _load_air_writing_module() -> ModuleType:
@@ -129,11 +129,38 @@ def run_sequential_mode(air_writing: ModuleType, classifier: DigitClassifier) ->
     classify_paths(classifier, new_files)
 
 
+def configure_display_window(window_name: str, window_mode: str) -> None:
+    """Configure OpenCV window size: 'normal', '80%', or 'fullscreen'."""
+    if window_mode == "normal":
+        return
+
+    cv2.namedWindow(window_name, cv2.WINDOW_NORMAL)
+    if window_mode == "fullscreen":
+        cv2.setWindowProperty(window_name, cv2.WND_PROP_FULLSCREEN, cv2.WINDOW_FULLSCREEN)
+        return
+
+    # 80% of primary screen resolution (fallback to 1280x720 if tkinter is unavailable)
+    screen_w, screen_h = 1600, 900
+    try:
+        import tkinter as tk
+
+        root = tk.Tk()
+        root.withdraw()
+        screen_w = root.winfo_screenwidth()
+        screen_h = root.winfo_screenheight()
+        root.destroy()
+    except Exception:
+        pass
+
+    cv2.resizeWindow(window_name, int(screen_w * 0.8), int(screen_h * 0.8))
+
+
 def run_realtime_mode(
     air_writing: ModuleType,
     classifier: DigitClassifier,
     camera_index: int = 0,
     save_captured: bool = True,
+    window_mode: str = "80%",
 ) -> None:
     """Run real-time air-writing loop and classify immediately on [R] commit."""
     air_writing.ensure_hand_model()
@@ -175,6 +202,8 @@ def run_realtime_mode(
     pred_color = (200, 200, 200)
     prev_time = time.time()
     last_timestamp_ms = 0
+    window_name = "Air-Writing + CNN Digit Detector"
+    configure_display_window(window_name, window_mode)
 
     try:
         while cap.isOpened():
@@ -263,7 +292,7 @@ def run_realtime_mode(
             cv2.rectangle(display_frame, (W - 122, 10), (W - 10, 122), (255, 255, 255), 1)
             cv2.putText(display_frame, "28x28 CNN", (W - 115, 140), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (255, 255, 255), 1)
 
-            cv2.imshow("Air-Writing + CNN Digit Detector", display_frame)
+            cv2.imshow(window_name, display_frame)
 
             key = cv2.waitKey(1) & 0xFF
             if key in (ord("q"), ord("Q")):
@@ -353,6 +382,12 @@ def parse_args() -> argparse.Namespace:
         help="Khong luu file PNG 28x28 xuong o dia trong che do realtime.",
     )
     parser.add_argument(
+        "--window",
+        choices=("normal", "80%", "fullscreen"),
+        default="80%",
+        help="Kich thuoc cua so hien thi: normal, 80%% man hinh (mac dinh), hoac fullscreen.",
+    )
+    parser.add_argument(
         "--input",
         type=Path,
         default=None,
@@ -382,6 +417,7 @@ def main() -> None:
             classifier=classifier,
             camera_index=args.camera,
             save_captured=not args.no_save,
+            window_mode=args.window,
         )
     elif args.mode == "sequential":
         run_sequential_mode(air_writing=air_writing, classifier=classifier)
