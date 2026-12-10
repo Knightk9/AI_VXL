@@ -24,3 +24,29 @@
   - `src/stroke_processor.py`: Multi-stroke accumulator (`PEN_DOWN` / `PEN_UP` / `CHAR_COMMIT`) & coordinate/canvas normalizer.
   - `src/digit_classifier.py`: Isolated digit classifier for `{9, 0, 2, 4}` + noise rejection.
   - `src/main.py`: Real-time webcam loop, visual HUD overlay, and FPS/latency logger.
+
+## 5. Quick Start (`main.py` — Integrated Air-Writing + CNN)
+Cài đặt các thư viện cần thiết từ [requirements.txt](requirements.txt):
+```bash
+pip install -r requirements.txt
+```
+
+Chạy chương trình tích hợp [main.py](main.py) (nạp `air_writing.py` và `model/models/digit_cnn.pth`):
+- **Chế độ thời gian thực (mặc định):** Vẽ qua webcam và nhấn `R` để nhận diện ngay.
+  ```bash
+  python main.py
+  ```
+- **Chế độ tuần tự:** Chạy `air_writing.main()` trước (nhấn `R` để lưu ảnh `28x28`, nhấn `Q` để thoát), sau đó tự động nhận diện các ảnh vừa lưu.
+  ```bash
+  python main.py --mode sequential
+  ```
+- **Chế độ nhận diện ảnh có sẵn:**
+  ```bash
+  python main.py --mode detect --input path/to/image_or_folder
+  ```
+
+### Điều khiển bàn phím (`realtime` / `sequential`)
+- **`W`**: Nhấc / Hạ bút (`PEN_UP` ↔ `PEN_DOWN`)
+- **`E`**: Xóa bảng vẽ hiện tại
+- **`R`**: Chốt nét, chuẩn hóa `28x28` và nhận diện chữ số (`{0, 2, 4, 9}` hoặc `REJECTED`)
+- **`Q`**: Thoát chương trình
