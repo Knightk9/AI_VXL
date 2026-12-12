@@ -28,8 +28,13 @@ weights/*.pth
 weights/*.onnx
 weights/*.onnx.data
 weights/*.npz
+weights/*.bin
 weights/*.jpg
 weights/*.png
+weights/trt_cache/
+
+# C++ build artifacts
+cpp/build/
 
 # OS / Screenshot clutter
 Screenshot*.png

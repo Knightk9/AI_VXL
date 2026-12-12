@@ -92,27 +92,36 @@ class PipelineConfig:
 
     # ByteTrack thresholds
     track_high_thresh: float = 0.50
-    track_low_thresh: float = 0.15
+    track_low_thresh: float = 0.25
     new_track_thresh: float = 0.50
     match_iou_thresh: float = 0.30
     max_frames_lost: int = 30  # 1.0 second at 30 FPS
+    min_track_hits: int = 2    # Require consecutive detections before surfacing a new track
+
+    # SCRFD face geometry sanity filter
+    min_face_size: int = 24
+    enable_face_sanity_filter: bool = True
 
     # EdgeFace recognition configuration
     aligned_size: Tuple[int, int] = (112, 112)
     similarity_thresh: float = 0.48  # Calibrated threshold for fine-tuned EdgeFace-XS
+    max_templates_per_user: int = 5
 
     # Anti-Spoofing configuration
     liveness_thresh: float = 0.695   # Calibrated threshold for fine-tuned 6-ch RepGhostFAS
     fas_crop_scale: float = 2.7
+    liveness_ema_alpha: float = 0.45
+    liveness_hysteresis: float = 0.10
+    liveness_min_real_streak: int = 2
 
     # Zero-training / inference enhancement flags
-    enable_lowlight_fallback: bool = True
+    enable_lowlight_fallback: bool = False
     enable_roi_enhance: bool = False
     enable_flip_tta: bool = False
     enable_synth_mask_template: bool = False
 
     # Asynchronous Slow-Task scheduling
-    reverify_interval_sec: float = 1.0  # Re-run EdgeFace + Anti-Spoofing every 1.0s per tracked face
+    reverify_interval_sec: float = 0.25  # Re-run EdgeFace + Anti-Spoofing every 0.25s for temporal smoothing
     queue_maxsize: int = 4
 
     weights_dir: str = "./weights"
@@ -227,14 +236,58 @@ class SCRFDDetector:
             print(f"[SCRFD] Ready (InsightFace '{pack_name}' 5-landmark SCRFD detector on {providers[0]})")
 
     @staticmethod
-    def _enhance_lowlight_bgr(frame_bgr: np.ndarray, gamma: float = 0.55) -> np.ndarray:
+    def _enhance_lowlight_bgr(frame_bgr: np.ndarray, gamma: float = 0.60) -> np.ndarray:
         lab = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2LAB)
         l, a, b = cv2.split(lab)
-        clahe = cv2.createCLAHE(clipLimit=3.0, tileGridSize=(8, 8))
+        clahe = cv2.createCLAHE(clipLimit=2.2, tileGridSize=(8, 8))
         l2 = clahe.apply(l)
         lut = np.array([((i / 255.0) ** gamma) * 255.0 for i in range(256)], dtype=np.uint8)
         l2 = cv2.LUT(l2, lut)
         return cv2.cvtColor(cv2.merge([l2, a, b]), cv2.COLOR_LAB2BGR)
+
+    @staticmethod
+    def _enhance_haze_bgr(frame_bgr: np.ndarray) -> np.ndarray:
+        """Removes milky black-level haze/glare veil with 2%-98% contrast stretch + mild CLAHE."""
+        lo = np.percentile(frame_bgr, 2, axis=(0, 1))
+        hi = np.percentile(frame_bgr, 98, axis=(0, 1))
+        stretched = np.clip(
+            (frame_bgr.astype(np.float32) - lo) / np.maximum(1.0, hi - lo) * 255.0,
+            0.0,
+            255.0,
+        ).astype(np.uint8)
+        lab = cv2.cvtColor(stretched, cv2.COLOR_BGR2LAB)
+        l, a, b = cv2.split(lab)
+        clahe = cv2.createCLAHE(clipLimit=2.2, tileGridSize=(8, 8))
+        l2 = clahe.apply(l)
+        return cv2.cvtColor(cv2.merge([l2, a, b]), cv2.COLOR_LAB2BGR)
+
+    @staticmethod
+    def _is_valid_face(det: FaceDetection, min_face_size: int) -> bool:
+        """Rejects non-face false positives (fans/grilles) using size, aspect ratio, and 5-landmark layout."""
+        x1, y1, x2, y2 = [float(v) for v in det.bbox[:4]]
+        bw = x2 - x1
+        bh = y2 - y1
+        if bw < min_face_size or bh < min_face_size:
+            return False
+        aspect = bw / max(bh, 1.0)
+        if not (0.40 <= aspect <= 2.0):
+            return False
+
+        lm = det.landmarks
+        mx1, my1, mx2, my2 = x1 - 0.25 * bw, y1 - 0.25 * bh, x2 + 0.25 * bw, y2 + 0.25 * bh
+        if np.any(lm[:, 0] < mx1) or np.any(lm[:, 0] > mx2) or np.any(lm[:, 1] < my1) or np.any(lm[:, 1] > my2):
+            return False
+
+        ey = 0.5 * (float(lm[0, 1]) + float(lm[1, 1]))
+        my = 0.5 * (float(lm[3, 1]) + float(lm[4, 1]))
+        ny = float(lm[2, 1])
+        if my <= ey + 0.08 * bh:
+            return False
+        if not (ey - 0.15 * bh <= ny <= my + 0.15 * bh):
+            return False
+        if float(np.linalg.norm(lm[1] - lm[0])) < 0.10 * bw:
+            return False
+        return True
 
     @staticmethod
     def _bbox_iou(box_a: np.ndarray, box_b: np.ndarray) -> float:
@@ -264,7 +317,10 @@ class SCRFDDetector:
             box = bboxes[i, :4].astype(np.float32)
             score = float(bboxes[i, 4])
             lms = kpss[i].astype(np.float32).reshape(5, 2)
-            results.append(FaceDetection(bbox=box, score=score, landmarks=lms))
+            det = FaceDetection(bbox=box, score=score, landmarks=lms)
+            if self.config.enable_face_sanity_filter and not self._is_valid_face(det, self.config.min_face_size):
+                continue
+            results.append(det)
         return results
 
     def detect(self, frame_bgr: np.ndarray, min_score: float = 0.15) -> List[FaceDetection]:
@@ -277,10 +333,15 @@ class SCRFDDetector:
             small = cv2.resize(frame_bgr, (160, 90), interpolation=cv2.INTER_AREA)
             l_chan = cv2.cvtColor(small, cv2.COLOR_BGR2LAB)[:, :, 0]
             mean_l = float(np.mean(l_chan))
+            p05_l = float(np.percentile(l_chan, 5))
             p20_l = float(np.percentile(l_chan, 20))
             p95_l = float(np.percentile(l_chan, 95))
-            if mean_l < 100.0 or (p95_l - p20_l) > 130.0:
-                enhanced = self._enhance_lowlight_bgr(frame_bgr, gamma=0.55)
+            enhanced: Optional[np.ndarray] = None
+            if mean_l < 95.0:
+                enhanced = self._enhance_lowlight_bgr(frame_bgr, gamma=0.60)
+            elif (p95_l - p20_l) > 140.0 or (p05_l > 30.0 and (p95_l - p05_l) < 200.0):
+                enhanced = self._enhance_haze_bgr(frame_bgr)
+            if enhanced is not None:
                 enh_results = self._run_raw_detect(enhanced, min_score)
                 if enh_results:
                     merged = sorted(results + enh_results, key=lambda d: -d.score)
@@ -346,11 +407,13 @@ class FaceTrack:
         FaceTrack._id_counter += 1
         self.kf = KalmanBoxFilter(det.bbox)
         self.bbox = det.bbox.copy()
+        self.raw_bbox = det.bbox.copy()
         self.score = det.score
         self.landmarks = det.landmarks.copy()
         self.state = "tracked"
         self.frame_id = frame_id
         self.time_since_update = 0
+        self.hits = 1
 
     def predict(self):
         self.bbox = self.kf.predict()
@@ -358,11 +421,13 @@ class FaceTrack:
 
     def update(self, det: FaceDetection, frame_id: int):
         self.bbox = self.kf.update(det.bbox)
+        self.raw_bbox = det.bbox.copy()
         self.score = det.score
         self.landmarks = det.landmarks.copy()
         self.state = "tracked"
         self.frame_id = frame_id
         self.time_since_update = 0
+        self.hits += 1
 
 class ByteTracker:
     """
@@ -446,7 +511,7 @@ class ByteTracker:
 
         self.tracked = next_tracked
         self.lost = [t for t in next_lost if t.time_since_update <= self.cfg.max_frames_lost]
-        return list(self.tracked)
+        return [t for t in self.tracked if t.hits >= self.cfg.min_track_hits]
 
 
 class EdgeFaceONNX:
@@ -703,6 +768,9 @@ class TrackStatus:
     similarity: float = 0.0
     is_real: Optional[bool] = None
     liveness_score: float = 0.0
+    liveness_ema: Optional[float] = None
+    real_streak: int = 0
+    fake_streak: int = 0
     last_checked: float = 0.0
     pending: bool = False
 
@@ -727,6 +795,7 @@ class LaptopFacePipeline:
             cand = os.path.join(config.weights_dir, "edgeface_finetuned.onnx")
             if os.path.exists(cand):
                 edgeface_onnx = cand
+        """
         if repghostfas_ckpt is None:
             cand_onnx = os.path.join(config.weights_dir, "repghostfas_finetuned.onnx")
             cand_pth = os.path.join(config.weights_dir, "repghostfas_finetuned.pth")
@@ -734,6 +803,7 @@ class LaptopFacePipeline:
                 repghostfas_ckpt = cand_onnx
             elif os.path.exists(cand_pth):
                 repghostfas_ckpt = cand_pth
+        """
 
         self.detector = SCRFDDetector(config, custom_onnx_path=scrfd_onnx)
         self.aligner = FivePointAligner(output_size=config.aligned_size)
@@ -812,7 +882,22 @@ class LaptopFacePipeline:
         emb = self.recognizer.build_enrollment_template(aligned)
 
         with self.lock:
-            self.user_db[user_name] = emb
+            existing = self.user_db.get(user_name)
+            if existing is None:
+                self.user_db[user_name] = emb
+                tpl_count = 1
+            else:
+                prev_arr = np.asarray(existing, dtype=np.float32)
+                if prev_arr.ndim == 1:
+                    prev_arr = prev_arr[None, :]
+                new_arr = np.asarray(emb, dtype=np.float32)
+                if new_arr.ndim == 1:
+                    new_arr = new_arr[None, :]
+                stacked = np.concatenate([prev_arr, new_arr], axis=0)
+                if len(stacked) > self.cfg.max_templates_per_user:
+                    stacked = stacked[-self.cfg.max_templates_per_user :]
+                self.user_db[user_name] = stacked
+                tpl_count = int(len(stacked))
             self._save_user_db()
             # Trigger immediate re-recognition on all active tracks
             for st in self.track_status.values():
@@ -821,11 +906,14 @@ class LaptopFacePipeline:
         # Save the aligned, cropped image
         ref_img_path = os.path.join(self.cfg.weights_dir, f"enrolled_{user_name}.jpg")
         cv2.imwrite(ref_img_path, aligned)
-        msg = f"Signed up '{user_name}'! (Liveness={live_score:.2f}, saved 112x112 crop to {ref_img_path})"
+        msg = (
+            f"Signed up '{user_name}'! (template {tpl_count}/{self.cfg.max_templates_per_user}, "
+            f"Liveness={live_score:.2f}, saved 112x112 crop to {ref_img_path})"
+        )
         print(f"[Sign-Up] {msg}")
         return True, msg
 
-    # Show worker that runs RepoGhostFAS and EdgeFace (T = 1s)
+    # Slow worker that runs RepGhostFAS and EdgeFace (T = reverify_interval_sec)
     def _slow_worker_loop(self):
         while self.running:
             try:
@@ -839,13 +927,46 @@ class LaptopFacePipeline:
 
             track_id, aligned_112, full_frame, bbox = job
             try:
-                # Anti-spoofing check
-                is_real, live_score = self.antispoof.check_liveness(full_frame, bbox)
+                # Anti-spoofing check + temporal EMA & hysteresis smoothing
+                _, live_score = self.antispoof.check_liveness(full_frame, bbox)
 
-                # Face embedding extraction and embedding vector comparision for face recognition
-                identity = "Unknown"
+                with self.lock:
+                    prev = self.track_status.get(track_id)
+                    prev_ema = prev.liveness_ema if prev is not None else None
+                    prev_is_real = prev.is_real if prev is not None else None
+                    real_streak = prev.real_streak if prev is not None else 0
+                    fake_streak = prev.fake_streak if prev is not None else 0
+
+                alpha = self.cfg.liveness_ema_alpha
+                ema = live_score if prev_ema is None else (alpha * live_score + (1.0 - alpha) * prev_ema)
+
+                if live_score >= self.cfg.liveness_thresh:
+                    real_streak += 1
+                    fake_streak = 0
+                else:
+                    fake_streak += 1
+                    real_streak = 0
+
+                if prev_is_real is True:
+                    if ema < (self.cfg.liveness_thresh - self.cfg.liveness_hysteresis) or (
+                        live_score < 0.35 and fake_streak >= 2
+                    ):
+                        is_real: Optional[bool] = False
+                    else:
+                        is_real = True
+                else:
+                    if ema >= self.cfg.liveness_thresh and real_streak >= self.cfg.liveness_min_real_streak:
+                        is_real = True
+                    elif live_score >= self.cfg.liveness_thresh and prev_is_real is None:
+                        is_real = None
+                    else:
+                        is_real = False
+
+                # Face embedding extraction and embedding vector comparison for face recognition
+                identity = "Verifying..."
                 best_sim = 0.0
-                if is_real:
+                if is_real is True:
+                    identity = "Unknown"
                     emb = self.recognizer.extract_embedding(aligned_112)
                     with self.lock:
                         gallery = dict(self.user_db)
@@ -855,7 +976,7 @@ class LaptopFacePipeline:
                             best_sim = sim
                             if sim >= self.cfg.similarity_thresh:
                                 identity = name
-                else:
+                elif is_real is False:
                     identity = "SPOOF ATTACK"
 
                 with self.lock:
@@ -864,7 +985,10 @@ class LaptopFacePipeline:
                     st.identity = identity
                     st.similarity = round(best_sim, 3)
                     st.is_real = is_real
-                    st.liveness_score = live_score
+                    st.liveness_ema = float(ema)
+                    st.liveness_score = round(ema, 3)
+                    st.real_streak = real_streak
+                    st.fake_streak = fake_streak
                     st.last_checked = time.time()
                     st.pending = False
                     self.track_status[track_id] = st
@@ -896,13 +1020,16 @@ class LaptopFacePipeline:
                     self.track_status[tid] = TrackStatus()
                 st = self.track_status[tid]
 
-                # Dispatch to Slow Task queue if new track or TTL expired
-                # not st.pending -> this tracked is not being processed in the slow task
-                if not st.pending and (now - st.last_checked >= self.cfg.reverify_interval_sec):
+                # Dispatch to Slow Task queue only on fresh detection (not Kalman coast) using unlagged raw_bbox
+                if (
+                    trk.time_since_update == 0
+                    and not st.pending
+                    and (now - st.last_checked >= self.cfg.reverify_interval_sec)
+                ):
                     if not self.work_queue.full():
                         st.pending = True
                         try:
-                            self.work_queue.put_nowait((tid, aligned_112, frame_bgr.copy(), trk.bbox.copy()))
+                            self.work_queue.put_nowait((tid, aligned_112, frame_bgr.copy(), trk.raw_bbox.copy()))
                         except queue.Full:
                             st.pending = False
 
@@ -937,19 +1064,21 @@ class LaptopFacePipeline:
             cv2.putText(vis, label, (x1 + 4, ly_top - 5), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 0, 0), 2)
 
         # Prune expired track states
+        tracked_ids = {t.track_id for t in self.tracker.tracked}
         lost_ids = {t.track_id for t in self.tracker.lost}
         with self.lock:
-            for k in [k for k in self.track_status if k not in active_ids and k not in lost_ids]:
+            for k in [k for k in self.track_status if k not in active_ids and k not in tracked_ids and k not in lost_ids]:
                 del self.track_status[k]
             enrolled_names = list(self.user_db.keys())
 
         # Show live 112x112 aligned face Picture-in-Picture preview in top-right corner
         if latest_aligned_preview is not None:
             h, w = vis.shape[:2]
-            pip_x1, pip_y1 = w - 124, 12
-            vis[pip_y1 : pip_y1 + 112, pip_x1 : pip_x1 + 112] = latest_aligned_preview
-            cv2.rectangle(vis, (pip_x1, pip_y1), (pip_x1 + 112, pip_y1 + 112), (255, 255, 255), 1)
-            cv2.putText(vis, "Aligned 112x112", (pip_x1 - 4, pip_y1 + 128), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (255, 255, 255), 1)
+            if h >= 140 and w >= 140:
+                pip_x1, pip_y1 = w - 124, 12
+                vis[pip_y1 : pip_y1 + 112, pip_x1 : pip_x1 + 112] = latest_aligned_preview
+                cv2.rectangle(vis, (pip_x1, pip_y1), (pip_x1 + 112, pip_y1 + 112), (255, 255, 255), 1)
+                cv2.putText(vis, "Aligned 112x112", (pip_x1 - 4, pip_y1 + 128), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (255, 255, 255), 1)
 
         # HUD Overlay
         dt_ms = (time.perf_counter() - t0) * 1000.0
@@ -965,7 +1094,7 @@ class LaptopFacePipeline:
         )
         cv2.putText(
             vis,
-            "Controls: [R] Sign-Up (1 Photo) | [N] Sign-Up w/ New Name | [C] Clear DB | [Q] Quit",
+            "Controls: [R] Sign-Up / Add Pose | [N] New Name | [C] Clear DB | [Q] Quit",
             (12, 54),
             cv2.FONT_HERSHEY_SIMPLEX,
             0.52,
@@ -1025,6 +1154,8 @@ def main():
         pipeline.sign_up_from_frame(args.user_name, img)
 
     cap = cv2.VideoCapture(cfg.camera_id)
+    # Request MJPG before width/height so V4L2 webcams unlock 1280x720@30 instead of capping at YUYV 640x480
+    cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
     cap.set(cv2.CAP_PROP_FRAME_WIDTH, cfg.frame_width)
     cap.set(cv2.CAP_PROP_FRAME_HEIGHT, cfg.frame_height)
     cap.set(cv2.CAP_PROP_FPS, cfg.target_fps)
@@ -1036,6 +1167,13 @@ def main():
             "Check camera permissions or pass --camera 1."
         )
 
+    actual_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+    actual_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+    actual_fps = cap.get(cv2.CAP_PROP_FPS)
+    fourcc_int = int(cap.get(cv2.CAP_PROP_FOURCC))
+    fourcc_str = fourcc_int.to_bytes(4, "little", signed=False).decode("ascii", errors="replace")
+    print(f"[Camera] Negotiated stream: {actual_w}x{actual_h} @ {actual_fps:.1f} FPS (FOURCC={fourcc_str})")
+
     window_name = "Face Recognition Pipeline (SCRFD + ByteTrack + EdgeFace + RepGhostFAS)"
     cv2.namedWindow(window_name, cv2.WINDOW_NORMAL)
 
@@ -1045,7 +1183,7 @@ def main():
 
     print("\n" + "=" * 76)
     print("LIVE WEBCAM RUNNING!")
-    print(f" - Look at the camera and press [R] (or [S]) to sign up as '{current_user_name}' (1 snapshot).")
+    print(f" - Look at the camera and press [R] (or [S]) to sign up / add a pose for '{current_user_name}'.")
     print("  - Press [N] to type a custom user name in the terminal and sign up.")
     print("  - Press [C] to clear enrolled users.")
     print("  - Press [Q] or [ESC] to quit.")
