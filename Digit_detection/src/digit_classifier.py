@@ -1,4 +1,4 @@
-"""Lightweight Open-Set PyTorch CNN for {0, 2, 4, 9} + REJECT."""
+"""Lightweight PyTorch CNN for {0, 2, 4, 9}."""
 
 from __future__ import annotations
 
@@ -11,9 +11,8 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-CLASS_NAMES: tuple[str, ...] = ("0", "2", "4", "9", "REJECT")
+CLASS_NAMES: tuple[str, ...] = ("0", "2", "4", "9")
 TARGET_DIGITS: tuple[str, ...] = ("0", "2", "4", "9")
-REJECT_INDEX: int = 4
 DIGIT_TO_INDEX: dict[int, int] = {0: 0, 2: 1, 4: 2, 9: 3}
 
 DEFAULT_CONF_THRESHOLD: float = 0.85
@@ -35,7 +34,7 @@ class AirDigitCNN(nn.Module):
     """Compact PyTorch CNN (< 5 MB) for 28x28 grayscale air-written digits.
 
     Input tensor shape: (B, 1, 28, 28), float32 normalized to [-1.0, 1.0].
-    Output logits shape: (B, 5) corresponding to CLASS_NAMES.
+    Output logits shape: (B, 4) corresponding to CLASS_NAMES.
     """
 
     def __init__(self, num_classes: int = len(CLASS_NAMES)) -> None:
@@ -83,9 +82,9 @@ def apply_dual_gate(
     conf_threshold: float = DEFAULT_CONF_THRESHOLD,
     margin_threshold: float = DEFAULT_MARGIN_THRESHOLD,
 ) -> PredictionResult:
-    """Apply open-set dual gate to suppress False Positives.
+    """Apply dual gate to suppress low-confidence or ambiguous predictions.
 
-    Emits a target digit only if top1 != REJECT, top1_prob >= conf_threshold,
+    Emits a target digit only if top1_prob >= conf_threshold
     and (top1_prob - top2_prob) >= margin_threshold.
     """
     sorted_idx = np.argsort(probs)[::-1]
@@ -95,11 +94,7 @@ def apply_dual_gate(
     margin = float(probs[top1_idx] - probs[top2_idx])
     raw_label = CLASS_NAMES[top1_idx]
 
-    accepted = (
-        top1_idx != REJECT_INDEX
-        and top1_prob >= conf_threshold
-        and margin >= margin_threshold
-    )
+    accepted = top1_prob >= conf_threshold and margin >= margin_threshold
     return PredictionResult(
         digit=raw_label if accepted else None,
         raw_label=raw_label,
