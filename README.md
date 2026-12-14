@@ -56,3 +56,22 @@ Chạy chương trình tích hợp [main.py](main.py) (nạp `Air_Writting/src/a
 - **`E`**: Xóa bảng vẽ hiện tại
 - **`R`**: Chốt nét, chuẩn hóa `28x28` và nhận diện chữ số (`{0, 2, 4, 9}` hoặc `REJECTED`)
 - **`Q`**: Thoát chương trình
+
+## 6. Luồng Camera RTSP độ trễ thấp (`camera_stream.py`)
+Module [camera_stream.py](camera_stream.py) thu luồng RTSP đa luồng (tách giải mã + xả burst buffer) để dùng cho Jetson Nano / OpenCV:
+
+1. **Nếu Jetson Nano khác dải mạng với camera (`192.168.1.114`):**
+   ```bash
+   sudo ip addr add 192.168.1.200/24 dev eth0
+   ping -c 2 192.168.1.114
+   ```
+2. **Đo FPS & độ trễ (không cần màn hình):**
+   ```bash
+   python camera_stream.py --benchmark 5
+   ```
+3. **Mở cửa sổ xem trực tiếp (camera bị lắp ngược dùng `--rotate 180`):**
+   ```bash
+   python camera_stream.py --rotate 180
+   ```
+   - Tùy chọn hay dùng: `--flip` (lật gương ngang), `--max-width 960` (giảm độ phân giải cho nhẹ trên Jetson 4GB), `--transport udp`.
+   - Phím tắt trên cửa sổ: `[Q]`/`ESC` thoát, `[O]` xoay `0° → 90° → 180° → 270°`, `[M]` lật gương, `[H]` ẩn/hiện HUD, `[R]` kết nối lại, `[S]` chụp ảnh.

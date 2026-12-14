@@ -156,6 +156,7 @@ class CameraStream:
         transport: str = "tcp",
         max_width: int | None = 1280,
         flip_horizontal: bool = False,
+        rotate: int = 0,
         timeout_sec: float = 3.0,
         reconnect_delay: float = 0.8,
         max_reconnect_delay: float = 3.0,
@@ -179,6 +180,9 @@ class CameraStream:
             int(max_width) if max_width is not None and int(max_width) > 0 else None
         )
         self._flip_horizontal: bool = bool(flip_horizontal)
+        if rotate not in (0, 90, 180, 270):
+            raise ValueError(f"Góc xoay không hợp lệ: {rotate!r} (chỉ hỗ trợ 0, 90, 180, 270)")
+        self._rotate: int = int(rotate)
         self.timeout_sec: float = max(0.5, float(timeout_sec))
         self.reconnect_delay: float = max(0.1, float(reconnect_delay))
         self.max_reconnect_delay: float = max(
@@ -266,6 +270,18 @@ class CameraStream:
     def flip_horizontal(self) -> bool:
         with self._cond:
             return self._flip_horizontal
+
+    def set_rotate(self, degrees: int) -> None:
+        """Đổi góc xoay khung hình (0, 90, 180, 270) ngay trong lúc đang chạy."""
+        if degrees not in (0, 90, 180, 270):
+            raise ValueError(f"Góc xoay không hợp lệ: {degrees!r} (0, 90, 180, 270)")
+        with self._cond:
+            self._rotate = int(degrees)
+
+    @property
+    def rotate(self) -> int:
+        with self._cond:
+            return self._rotate
 
     def request_reconnect(self) -> None:
         """Yêu cầu luồng nền ngắt phiên hiện tại và kết nối lại ngay."""
@@ -390,6 +406,13 @@ class CameraStream:
             frame = cv2.resize(frame, (new_w, new_h), interpolation=cv2.INTER_LINEAR)
         with self._cond:
             do_flip = self._flip_horizontal
+            rot = self._rotate
+        if rot == 90:
+            frame = cv2.rotate(frame, cv2.ROTATE_90_CLOCKWISE)
+        elif rot == 180:
+            frame = cv2.rotate(frame, cv2.ROTATE_180)
+        elif rot == 270:
+            frame = cv2.rotate(frame, cv2.ROTATE_90_COUNTERCLOCKWISE)
         if do_flip:
             frame = cv2.flip(frame, 1)
         return np.ascontiguousarray(frame)
@@ -825,7 +848,7 @@ def _draw_hud(
     )
     cv2.putText(
         frame,
-        "[Q]: Thoat | [M]: Lat guong | [H]: An/Hien HUD | [R]: Ket noi lai | [S]: Chup anh",
+        "[Q]: Thoat | [M]: Lat guong | [O]: Xoay | [H]: An/Hien HUD | [R]: Ket noi lai | [S]: Chup anh",
         (18, h - 20),
         cv2.FONT_HERSHEY_SIMPLEX,
         0.5,
@@ -888,6 +911,8 @@ def run_viewer(
                 show_hud = not show_hud
             elif key in (ord("m"), ord("M")):
                 stream.set_flip_horizontal(not stream.flip_horizontal)
+            elif key in (ord("o"), ord("O")):
+                stream.set_rotate((stream.rotate + 90) % 360)
             elif key in (ord("r"), ord("R")):
                 stream.request_reconnect()
             elif key in (ord("s"), ord("S")):
@@ -1075,6 +1100,13 @@ def parse_args() -> argparse.Namespace:
         help="Lật gương ngang (giống chế độ Air-Writing).",
     )
     parser.add_argument(
+        "--rotate",
+        type=int,
+        choices=(0, 90, 180, 270),
+        default=0,
+        help="Xoay khung hình theo chiều kim đồng hồ: 0, 90, 180 (lật ngược), 270.",
+    )
+    parser.add_argument(
         "--window",
         choices=("normal", "80%", "fullscreen"),
         default="80%",
@@ -1111,6 +1143,7 @@ def main() -> int:
         transport=args.transport,
         max_width=args.max_width if args.max_width > 0 else None,
         flip_horizontal=args.flip,
+        rotate=args.rotate,
         timeout_sec=args.timeout,
     )
     if args.benchmark > 0:
