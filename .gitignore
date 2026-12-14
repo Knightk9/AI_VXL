@@ -32,3 +32,4 @@ Thumbs.db
 **/MNIST/
 git rm -r --cached MNIST/
 git commit -m "chore: untrack MNIST"
+phanmem/
