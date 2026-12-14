@@ -28,3 +28,7 @@ Thumbs.db
 .vscode/
 .idea/
 *arc/
+# Datasets
+**/MNIST/
+git rm -r --cached MNIST/
+git commit -m "chore: untrack MNIST"
