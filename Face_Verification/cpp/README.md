@@ -62,11 +62,67 @@ Face_Verification/cpp/
           └─► AuthResult: RECOGNIZED (identity, auth_level) hoặc UNREGISTERED
 ```
 
+### 1.4 Định dạng dữ liệu Vào / Ra của toàn khối (Module I/O Contract)
+
+#### A. Giao diện Public C++ API (`fr::FaceRecognitionModule`)
+
+| Phương thức | Dữ liệu đầu vào (Input) | Dữ liệu đầu ra (Output) | Ghi chú |
+| :--- | :--- | :--- | :--- |
+| `verify(image_bgr, person_id)` | `const cv::Mat& image_bgr` (`CV_8UC3` BGR, kích thước `H×W` bất kỳ)<br>`int person_id` (ID người dùng / track từ caller) | `fr::AuthResult` | Tự chạy SCRFD chọn mặt lớn nhất rồi qua Anti-Spoof + Align + EdgeFace + DB |
+| `verify_detected(image_bgr, person_id, face)` | `const cv::Mat& image_bgr` (`CV_8UC3` BGR)<br>`int person_id`<br>`const FaceDetection& face` | `fr::AuthResult` | Bỏ qua bước SCRFD khi caller đã có sẵn bbox & 5 landmarks |
+| `register_user(identity, auth_level, image_bgr)` | `const std::string& identity` (UTF-8, khác rỗng)<br>`int auth_level`<br>`const cv::Mat& image_bgr` (`CV_8UC3` BGR) | `fr::EnrollResult` + ghi DB `FDB2` + ảnh `<weights_dir>/enrolled_<identity>.jpg` (`112×112` `CV_8UC3` BGR) | Yêu cầu đúng 1 khuôn mặt thật hợp lệ trong khung hình |
+| `detect_faces(image_bgr, min_score)` | `const cv::Mat& image_bgr` (`CV_8UC3` BGR)<br>`float min_score` (`[0.0 .. 1.0]`) | `std::vector<fr::FaceDetection>` | Danh sách khuôn mặt đã qua NMS & sanity filter |
+| `align_face(image_bgr, landmarks)` | `const cv::Mat& image_bgr` (`CV_8UC3` BGR)<br>`const std::array<cv::Point2f, 5>& landmarks` | `cv::Mat` (`aligned_size × aligned_size`, mặc định `112×112` `CV_8UC3` BGR) | Căn chỉnh theo 5 điểm chuẩn ArcFace |
+| `list_users()` | *(không)* | `std::vector<std::pair<std::string, int>>` | Danh sách `{identity, auth_level}` |
+| `remove_user(identity)` / `clear_users()` | `const std::string& identity` / *(không)* | `bool` / `void` (cập nhật file DB trên đĩa) | Xóa 1 user hoặc toàn bộ DB |
+| `reset_person(person_id)` / `prune_persons(active_ids)` | `int person_id` / `const std::unordered_set<int>&` | `void` | Xóa trạng thái liveness EMA/streak theo ID |
+
+#### B. Chi tiết định dạng các Struct Vào / Ra cốt lõi (`types.hpp`)
+- **`fr::FaceDetection`**:
+  - `bbox`: `std::array<float, 4>` = `[x1, y1, x2, y2]` theo tọa độ pixel ảnh gốc.
+  - `score`: `float` (`[0.0 .. 1.0]`), độ tin cậy phát hiện khuôn mặt.
+  - `landmarks`: `std::array<cv::Point2f, 5>` theo thứ tự `[left_eye, right_eye, nose_tip, left_mouth, right_mouth]` (tọa độ pixel ảnh gốc).
+- **`fr::AuthResult`**:
+  - `status`: `fr::AuthStatus` (`NO_FACE=0`, `VERIFYING=1`, `SPOOF_WARNING=2`, `UNREGISTERED=3`, `RECOGNIZED=4`).
+  - `person_id`: `int` (truyền lại từ caller).
+  - `identity`: `std::string` (tên người dùng khi `RECOGNIZED`; chuỗi rỗng ở các trạng thái khác).
+  - `auth_level`: `int` (cấp quyền khi `RECOGNIZED`; `0` ở các trạng thái khác).
+  - `similarity`: `float` (`[0.0 .. 1.0]`, làm tròn 3 chữ số thập phân — cosine similarity lớn nhất).
+  - `liveness_score`: `float` (`[0.0 .. 1.0]`, làm tròn 3 chữ số thập phân — giá trị EMA liveness).
+  - `has_face`: `bool` (`false` khi `NO_FACE`, `true` ở các trạng thái còn lại).
+  - `detection`: `fr::FaceDetection` (bbox, score, 5 landmarks của khuôn mặt được đánh giá).
+  - `aligned_face`: `cv::Mat` (`112×112` `CV_8UC3` BGR — **chỉ được gán khi vượt qua liveness**, rỗng nếu `NO_FACE` / `VERIFYING` / `SPOOF_WARNING`).
+- **`fr::EnrollResult`**:
+  - `success` (`bool`), `message` (`std::string`), `identity` (`std::string`), `auth_level` (`int`), `template_count` (`int`, `1..max_templates_per_user`), `liveness_score` (`float`).
+
+#### C. Đầu vào / Đầu ra của ứng dụng thực thi `face_pipeline` (`apps/main.cpp`)
+- **Đầu vào:** Luồng video V4L2 (`MJPG 1280×720 @ 30 FPS`, lật ngang) hoặc GStreamer (`--gst-pipeline`), các CLI flags cấu hình, ảnh đăng ký tĩnh tùy chọn (`--signup-image`), và phím tương tác (`[R]/[S]/[N]/[C]/[Q]`).
+- **Đầu ra:** Cửa sổ OpenCV HUD (`1280×720` kèm PiP `112×112` ở góc phải trên, hoặc log console khi bật `--headless`), file DB nhị phân `FDB2` tại `--db-path`, và ảnh mẫu `<weights_dir>/enrolled_<identity>.jpg`.
+
 ---
 
-## 2. Đặc tả kỹ thuật từng module
+## 2. Đặc tả kỹ thuật & Định dạng Vào / Ra từng module con
+
+### Bảng tổng hợp Vào / Ra giữa các khối con
+
+| Khối con | Input chính | Output chính | Tensor ONNX (nếu có) |
+| :--- | :--- | :--- | :--- |
+| **`ort_utils`** | `PipelineConfig`, `intra_threads`, custom paths | `Ort::SessionOptions`, tên EP, đường dẫn ONNX & cờ `is_minifasnet` | — |
+| **`SCRFDDetector`** | `cv::Mat` (`CV_8UC3` BGR `H×W`), `min_score` | `std::vector<FaceDetection>` (`[x1,y1,x2,y2]`, `score`, 5 pts) | In: `float32[1,3,Hc,Wc]` RGB `(x-127.5)/128`<br>Out: 9 tensors (scores/bboxes/kps × 3 strides) |
+| **`ByteTracker`** | `std::vector<FaceDetection>` | `std::vector<FaceTrack>` (`track_id`, `bbox`, `raw_bbox`, `landmarks`, `hits`) | — |
+| **`AntiSpoofEngine`** | `cv::Mat` (`CV_8UC3` BGR), `bbox[4]` | `std::pair<bool, float>` (`{is_real, real_prob}`) | MiniFAS: `float32[1,3,80,80]` BGR `[0..255]`<br>RepGhost: `float32[1,3\|6,112,112]` RGB `[0..1]`<br>Out: `float32[1,n_cls]` logits |
+| **`FivePointAligner`** | `cv::Mat` (`CV_8UC3` BGR), 5 `cv::Point2f` | `cv::Mat` (`112×112` `CV_8UC3` BGR đã align) | — |
+| **`EdgeFaceONNX`** | `cv::Mat` (`112×112` `CV_8UC3` BGR) | `std::vector<float>` (`512` chiều L2-norm) / cosine `float` | In: `float32[1,3,112,112]` RGB `[-1..1]`<br>Out: `float32[1,512]` |
+| **`FaceRecognitionModule`** | `cv::Mat` BGR + `person_id` (+ `FaceDetection`) | `fr::AuthResult` / `fr::EnrollResult` | Điều phối Fast/Slow + EMA/Streak |
+| **`UserDatabase`** | `embedding[512]`, `identity`, `auth_level` | `fr::MatchResult`, file nhị phân `FDB2` | — |
 
 ### 2.1 Khởi tạo ONNX Runtime & Resolve Weights (`ort_utils.hpp` / `ort_utils.cpp`)
+
+- **Định dạng Vào / Ra:**
+  - `make_session_options(const PipelineConfig& cfg, int intra_threads, std::string& ep_used)` $\rightarrow$ `Ort::SessionOptions` (ghi tên provider đã chọn vào `ep_used`, ví dụ `"TensorRT(FP16)+CUDA"` hoặc `"CPUExecutionProvider"`).
+  - `resolve_scrfd_path(cfg, custom)` $\rightarrow$ `std::string`; `resolve_edgeface_path(cfg, custom)` $\rightarrow$ `std::string`.
+  - `resolve_fas_path(cfg, custom_ckpt)` $\rightarrow$ `std::pair<std::string, bool>` (`{onnx_path, is_minifasnet}`).
+  - `bbox_iou(const std::array<float, 4>& a, const std::array<float, 4>& b)` $\rightarrow$ `float` (`[0.0 .. 1.0]`); `now_seconds()` $\rightarrow$ `double` (giây từ `steady_clock`).
 
 #### Thứ tự ưu tiên Execution Provider (EP)
 Hàm `make_session_options(cfg, intra_threads, ep_used)` cấu hình session theo chế độ `ORT_SEQUENTIAL`, `ORT_ENABLE_ALL`, bật CPU Memory Arena & Memory Pattern, `inter_op_num_threads = 1`, `intra_op_num_threads = max(1, intra_threads)`, sau đó gắn EP theo thứ tự:
@@ -99,6 +155,10 @@ Hàm `make_session_options(cfg, intra_threads, ep_used)` cấu hình session the
 
 Lớp `SCRFDDetector` bọc mô hình SCRFD 2.5G kèm 5 điểm mốc (`leye`, `reye`, `nose`, `lmouth`, `rmouth`):
 
+- **Định dạng Vào / Ra:**
+  - **C++ API (`detect`):** Input là `const cv::Mat& frame_bgr` (`CV_8UC3` BGR kích thước `H×W` bất kỳ) và `float min_score`; Output là `std::vector<FaceDetection>` (tọa độ `bbox` và 5 `landmarks` đã quy đổi về pixel ảnh gốc, qua NMS `0.40` và sanity filter).
+  - **ONNX Tensor I/O:** Input `float32[1, 3, canvas_h, canvas_w]` (RGB NCHW, chuẩn hóa `(x - 127.5) / 128.0`); Output gồm 9 tensors ứng với 3 FPN strides `{8, 16, 32}` (`outs[0..2]` scores `[N_s, 1]`, `outs[3..5]` bbox distances `[N_s, 4]`, `outs[6..8]` landmark offsets `[N_s, 10]`, với `N_s = (canvas_h / s) * (canvas_w / s) * 2`).
+
 1. **Tiền xử lý & Dynamic Stride-32 Padding (`enable_dynamic_pad = true`):**
    - Resize khung hình bảo toàn tỉ lệ sao cho vừa khung tối đa `det_size_w × det_size_h` (`640×640`).
    - Khi `enable_dynamic_pad == true`, kích thước canvas được làm tròn lên bội số của 32 (`((dim + 31) / 32) * 32`). Với đầu vào `1280×720`, ảnh resize thành `640×360` và pad thành **`640×384`** thay vì `640×640` — giữ nguyên `det_scale = 0.5` nhưng giảm ~40% số phép tính FLOPs.
@@ -126,6 +186,9 @@ Lớp `SCRFDDetector` bọc mô hình SCRFD 2.5G kèm 5 điểm mốc (`leye`, `
 ### 2.3 Căn chỉnh khuôn mặt 5 điểm (`aligner.hpp` / `aligner.cpp`)
 
 `FivePointAligner` chuẩn hóa khuôn mặt về kích thước `output_size × output_size` (mặc định `112×112`):
+- **Định dạng Vào / Ra (`align`):**
+  - **Input:** `const cv::Mat& frame_bgr` (`CV_8UC3` BGR) + `const std::array<cv::Point2f, 5>& landmarks` (5 điểm pixel theo thứ tự `[leye, reye, nose, lmouth, rmouth]`).
+  - **Output:** `cv::Mat` kích thước `output_size × output_size` (mặc định `112×112`), định dạng `CV_8UC3` BGR.
 - Tọa độ chuẩn ArcFace cho `112×112`:
   - Mắt trái: `(38.2946, 51.6963)`
   - Mắt phải: `(73.5318, 51.5014)`
@@ -138,6 +201,11 @@ Lớp `SCRFDDetector` bọc mô hình SCRFD 2.5G kèm 5 điểm mốc (`leye`, `
 ---
 
 ### 2.4 Theo dõi đa khuôn mặt ByteTrack (`tracker.hpp` / `tracker.cpp`)
+
+- **Định dạng Vào / Ra:**
+  - `ByteTracker::update(const std::vector<FaceDetection>& detections)` $\rightarrow$ `std::vector<FaceTrack>` (chỉ trả về các track đã xác nhận `hits >= min_track_hits`). Mỗi `FaceTrack` gồm: `track_id` (`int`), `bbox` (`std::array<float, 4>` đã lọc Kalman), `raw_bbox` (`std::array<float, 4>` từ detector), `score` (`float`), `landmarks` (`std::array<cv::Point2f, 5>`), `tracked` (`bool`), `frame_id`, `time_since_update`, `hits`.
+  - `KalmanBoxFilter::predict()` / `update(bbox)`: nhận và trả về `std::array<float, 4>` `[x1, y1, x2, y2]` (nội bộ ánh xạ sang vector đo `z = [cx, cy, s, r]`).
+  - `solve_hungarian(const std::vector<std::vector<float>>& cost)` $\rightarrow$ `std::vector<int>` kích thước `n` (chỉ số cột được gán cho từng hàng, hoặc `-1` nếu chưa ghép).
 
 1. **`KalmanBoxFilter` (không phụ thuộc `cv::KalmanFilter` heap-allocated):**
    - Vector trạng thái 7 chiều trên stack: $x = [c_x, c_y, s, r, v_x, v_y, v_s]^\top$ với diện tích $s = w \cdot h$, tỉ lệ $r = w / h$.
@@ -158,6 +226,10 @@ Lớp `SCRFDDetector` bọc mô hình SCRFD 2.5G kèm 5 điểm mốc (`leye`, `
 
 `AntiSpoofEngine` tự động đọc shape đầu vào từ metadata của ONNX graph (`in_chans_`, `in_h_`, `in_w_`) và hỗ trợ hai kiến trúc:
 
+- **Định dạng Vào / Ra (`check_liveness`):**
+  - **C++ API:** Input là `const cv::Mat& frame_bgr` (`CV_8UC3` BGR) và `const std::array<float, 4>& bbox` (`[x1, y1, x2, y2]` pixel); Output là `std::pair<bool, float>` gồm `{is_real, real_prob}` (`real_prob` trong `[0.0 .. 1.0]`, làm tròn 3 chữ số thập phân).
+  - **ONNX Tensor Output:** `float32[1, n_cls]` logits thô; tính softmax và lấy xác suất lớp `1` (`softmax[1]`) làm `real_prob`.
+
 | Tham số / Hành vi | **MiniFASNetV2** (`is_minifasnet = true`) | **RepGhostFAS** (`is_minifasnet = false`) |
 | :--- | :--- | :--- |
 | Kích thước tensor mặc định | `[1, 3, 80, 80]` | `[1, 3 hoặc 6, 112, 112]` |
@@ -170,6 +242,12 @@ Lớp `SCRFDDetector` bọc mô hình SCRFD 2.5G kèm 5 điểm mốc (`leye`, `
 ### 2.6 Trích xuất đặc trưng nhận diện (`recognizer.hpp` / `recognizer.cpp`)
 
 `EdgeFaceONNX` nhận ảnh đã align `112×112` BGR:
+- **Định dạng Vào / Ra:**
+  - **C++ API:**
+    - `extract_embedding(const cv::Mat& aligned_bgr_112)` (`112×112` `CV_8UC3` BGR; tự resize nếu khác cỡ) $\rightarrow$ `std::vector<float>` (`512` phần tử, chuẩn hóa L2 `||v||_2 = 1`).
+    - `build_enrollment_templates(const cv::Mat& aligned_bgr_112)` $\rightarrow$ `std::vector<std::vector<float>>` (`1` vector 512-D, hoặc `2` vector nếu bật `enable_synth_mask_template`).
+    - `compute_template_similarity(emb, refs)` $\rightarrow$ `float` (max cosine dot-product trong `[-1.0 .. 1.0]`, trả `-1.0` nếu `refs` rỗng).
+  - **ONNX Tensor I/O:** Input `float32[1, 3, 112, 112]` (RGB NCHW chuẩn hóa `[-1.0, 1.0]`); Output `float32[1, 512]` raw embedding (sau đó chuẩn hóa L2 trong C++).
 - Đóng gói BGR → NCHW RGB chuẩn hóa về `[-1.0, 1.0]` qua công thức `pixel * (1 / 127.5) - 1.0`, chạy inference ra vector 512 chiều rồi chuẩn hóa L2.
 - Các cờ tăng cường suy luận (mặc định `false` để tối đa tốc độ):
   - `enable_roi_enhance`: nếu kênh `L` trung bình trên ảnh aligned `< 80.0`, chạy CLAHE (`2.0, 4×4`) + gamma thích nghi `clamp(mean_l / 95.0, 0.55, 0.95)`.
@@ -180,6 +258,8 @@ Lớp `SCRFDDetector` bọc mô hình SCRFD 2.5G kèm 5 điểm mốc (`leye`, `
 ---
 
 ### 2.7 Quản lý trạng thái & Đa luồng (`face_recognition_module.hpp` / `face_recognition_module.cpp`)
+
+- **Định dạng Vào / Ra nội bộ (`evaluate_face`):** Nhận `frame_bgr` (`CV_8UC3`), `person_id` (`int`), `face` (`FaceDetection`) cùng trạng thái lịch sử `PersonLivenessState{liveness_ema, is_real, real_streak, fake_streak}` được tra cứu/cập nhật theo `person_id` trong `person_states_`, trả ra `fr::AuthResult` hoàn chỉnh.
 
 1. **Làm mượt liveness theo thời gian (`evaluate_face`, khóa theo `person_id`):**
    - Tính trung bình trượt mũ: $\text{ema}_t = \alpha \cdot \text{raw\_live}_t + (1 - \alpha) \cdot \text{ema}_{t-1}$ với $\alpha = 0.45$.
@@ -200,6 +280,13 @@ Lớp `SCRFDDetector` bọc mô hình SCRFD 2.5G kèm 5 điểm mốc (`leye`, `
 ### 2.8 Cơ sở dữ liệu người dùng nhị phân (`user_db.hpp` / `user_db.cpp`)
 
 `UserDatabase` lưu danh sách người dùng và template 512-D trên đĩa (`./weights/enrolled_users_cpp.bin`) bằng định dạng nhị phân **FDB2** (hỗ trợ đọc ngược chuẩn cũ **FDB1**, tự gán `auth_level = 1`):
+
+- **Định dạng Vào / Ra C++ API:**
+  - `load(path)` / `save(path)` $\rightarrow$ `bool`.
+  - `upsert_user(identity, auth_level, new_templates, max_templates)` $\rightarrow$ `int` (tổng số template hiện có của user sau khi thêm/cắt FIFO).
+  - `match(const std::vector<float>& embedding_512, float similarity_thresh)` $\rightarrow$ `fr::MatchResult{bool matched, std::string identity, int auth_level, float similarity}`.
+  - `list_users()` $\rightarrow$ `std::vector<std::pair<std::string, int>>` (`{identity, auth_level}`).
+  - Lưu trữ nội bộ dạng `std::map<std::string, UserRecord>` với `UserRecord{identity, auth_level, std::vector<std::vector<float>> templates}` (`kEmbeddingDim = 512`).
 
 ```text
 [Header]
