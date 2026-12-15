@@ -1,19 +1,17 @@
-# Secrets & tokens
+# Secrets & Protected Data (YELLOW Security Guardrails)
+.env
+data/test_protected/
 huggingFace_token.txt
 
-# Virtual environment & caches
-.venv/
-__pycache__/
-*.pyc
-*.pyo
-.pytest_cache/
+# Local Agent / Personal Notes
+GEMINI.local.md
+GEMINI.md
+GEMINI/
+discovery/
+SPEC.md
 
-# Archives & temporary files
-*.zip
-*.zip.tmp
-*.tar.gz
-
-# Cloned repos & raw/intermediate datasets
+# Reference / Cloned Repos & Raw/Intermediate Datasets
+_ref_air_writing/
 EdgeFace/
 RepoGhostFAS/
 SCRFD/
@@ -23,7 +21,22 @@ dataset_root/01_local_quarantine/
 dataset_root/02_public_raw/
 dataset_root/03_public_converted/
 
-# Model weights & runtime enrollment artifacts (keep calibrated_thresholds*.json)
+# Python / Virtual Environments / Caches
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ipynb_checkpoints/
+
+# Archives & Temporary Files
+*.zip
+*.zip.tmp
+*.tar.gz
+
+# Model Weights & Runtime Enrollment Artifacts (keep calibrated_thresholds*.json)
 weights/*.pth
 weights/*.onnx
 weights/*.onnx.data
@@ -33,8 +46,13 @@ weights/*.jpg
 weights/*.png
 weights/trt_cache/
 
-# C++ build artifacts
+# C++ Build Artifacts
 cpp/build/
+build/
 
-# OS / Screenshot clutter
+# OS / IDE / Screenshot Clutter
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
 Screenshot*.png
