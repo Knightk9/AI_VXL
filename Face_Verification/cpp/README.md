@@ -9,10 +9,10 @@ Tài liệu kỹ thuật chi tiết cho thư viện C++17 `face_recognition_modu
 ### 1.1 Mục tiêu thiết kế
 Module `fr_module` triển khai toàn bộ pipeline nhận diện khuôn mặt + chống giả mạo (Face Recognition & Presentation Attack Detection) hoàn toàn bằng C++17 trên nền **ONNX Runtime** và **OpenCV**, tách biệt khỏi Python runtime để đạt độ trễ thấp, bộ nhớ ổn định trên hệ thống RAM hợp nhất (Jetson Orin Nano 8 GB) và dễ nhúng trực tiếp vào các ứng dụng C++ khác thông qua facade [`fr::FaceRecognitionModule`](include/fr_module/face_recognition_module.hpp).
 
-### 1.2 Cấu trúc thư mục `cpp/`
+### 1.2 Cấu trúc thư mục `Face_Verification/cpp/`
 
 ```text
-cpp/
+Face_Verification/cpp/
 ├── CMakeLists.txt                       # Build 3 targets: face_recognition_module (static), face_pipeline, test_module
 ├── README.md                            # Tài liệu kỹ thuật chi tiết
 ├── third_party/onnxruntime/include/     # Header ONNX Runtime 1.21.0 C/C++ fallback
@@ -254,7 +254,7 @@ Lớp `SCRFDDetector` bọc mô hình SCRFD 2.5G kèm 5 điểm mốc (`leye`, `
 
 Trong `CMakeLists.txt` của ứng dụng ngoài:
 ```cmake
-add_subdirectory(path/to/AI/cpp)
+add_subdirectory(path/to/AI/Face_Verification/cpp)
 target_link_libraries(your_app PRIVATE face_recognition_module)
 ```
 
@@ -335,34 +335,34 @@ if (res.status == fr::AuthStatus::RECOGNIZED) {
 ### 5.1 Yêu cầu hệ thống
 - **Trình biên dịch:** C++17 (`g++` / `clang++`), CMake `>= 3.16`.
 - **OpenCV:** các component `core`, `imgproc`, `imgcodecs`, `videoio`, `highgui`, `calib3d`.
-- **ONNX Runtime:** khuyến nghị `1.21.0` (`libonnxruntime.so`). `CMakeLists.txt` tự tìm header trong `ONNXRUNTIME_ROOT/include`, `/usr/include/onnxruntime`, `/usr/local/include/...` hoặc fallback về `cpp/third_party/onnxruntime/include`; và tự tìm `libonnxruntime.so*` trong `ONNXRUNTIME_ROOT/lib`, `/usr/lib/aarch64-linux-gnu`, `/usr/lib/x86_64-linux-gnu`, `/usr/local/lib`.
+- **ONNX Runtime:** khuyến nghị `1.21.0` (`libonnxruntime.so`). `CMakeLists.txt` tự tìm header trong `ONNXRUNTIME_ROOT/include`, `/usr/include/onnxruntime`, `/usr/local/include/...` hoặc fallback về `Face_Verification/cpp/third_party/onnxruntime/include`; và tự tìm `libonnxruntime.so*` trong `ONNXRUNTIME_ROOT/lib`, `/usr/lib/aarch64-linux-gnu`, `/usr/lib/x86_64-linux-gnu`, `/usr/local/lib`.
 - **Cờ tối ưu CMake Release:** tự động bật `-O3 -mcpu=native -DNDEBUG` trên `aarch64/arm64` (kích hoạt NEON/FP16/dotprod), `-O3 -march=native -DNDEBUG` trên `x86_64`, và bật Link-Time Optimization (`INTERPROCEDURAL_OPTIMIZATION`) nếu trình biên dịch hỗ trợ.
 
 ### 5.2 Lệnh Build
 Chạy từ thư mục gốc của repository:
 ```bash
-mkdir -p cpp/build && cd cpp/build
+mkdir -p Face_Verification/cpp/build && cd Face_Verification/cpp/build
 # Nếu ONNX Runtime cài ở thư mục riêng (ví dụ trên Jetson), thêm:
 # cmake -DCMAKE_BUILD_TYPE=Release -DONNXRUNTIME_ROOT=/path/to/onnxruntime ..
 cmake -DCMAKE_BUILD_TYPE=Release ..
 cmake --build . -j4
-cd ../..
+cd ../../..
 ```
 
 ### 5.3 Chạy `face_pipeline` & Thiết lập Jetson Orin Nano
 ```bash
 # Chạy mặc định trên laptop (dùng MiniFASNetV2 + edgeface_finetuned.onnx)
-./cpp/build/face_pipeline --user-name "Khanh" --auth-level 3
+./Face_Verification/cpp/build/face_pipeline --user-name "Khanh" --auth-level 3
 
 # Chỉ chạy trên CPU (bỏ qua TensorRT/CUDA nếu muốn test CPU thuần)
-./cpp/build/face_pipeline --no-trt --no-cuda
+./Face_Verification/cpp/build/face_pipeline --no-trt --no-cuda
 
 # Chuẩn bị hiệu năng tối đa trên Jetson Orin Nano trước khi chạy
 sudo nvpmodel -m 0
 sudo jetson_clocks
 
 # Chạy camera CSI Jetson qua GStreamer ở chế độ headless
-./cpp/build/face_pipeline --headless --gst-pipeline \
+./Face_Verification/cpp/build/face_pipeline --headless --gst-pipeline \
   "nvarguscamerasrc ! video/x-raw(memory:NVMM),width=1280,height=720,framerate=30/1 ! nvvidconv ! video/x-raw,format=BGRx ! videoconvert ! video/x-raw,format=BGR ! appsink drop=1"
 ```
 *(Lần chạy đầu tiên bật TensorRT sẽ mất thời gian biên dịch engine FP16 và lưu vào `./weights/trt_cache`; các lần sau sẽ nạp trực tiếp trong vài giây.)*
@@ -370,7 +370,7 @@ sudo jetson_clocks
 ### 5.4 Chạy bộ test `test_module`
 `test_module` tạo thư mục tạm trong `/tmp/fr_module_test_tmp`, symlink các file ONNX từ `./weights` và kiểm tra 8 assertion bắt buộc:
 ```bash
-./cpp/build/test_module <real_img> <spoof_img> <impostor_img>
+./Face_Verification/cpp/build/test_module <real_img> <spoof_img> <impostor_img>
 ```
 8 kịch bản được kiểm tra tự động:
 1. **`NO_FACE`**: Ảnh đen trống trả về `AuthStatus::NO_FACE` và `register_user` từ chối.

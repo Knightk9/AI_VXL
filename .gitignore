@@ -20,6 +20,9 @@ dataset/
 dataset_root/01_local_quarantine/
 dataset_root/02_public_raw/
 dataset_root/03_public_converted/
+**/MNIST/
+*arc/
+phanmem/
 
 # Python / Virtual Environments / Caches
 __pycache__/
@@ -48,6 +51,7 @@ weights/trt_cache/
 
 # C++ Build Artifacts
 cpp/build/
+Face_Verification/cpp/build/
 build/
 
 # OS / IDE / Screenshot Clutter

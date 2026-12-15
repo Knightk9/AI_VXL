@@ -161,6 +161,9 @@ def run_realtime_mode(
     camera_index: int = 0,
     save_captured: bool = True,
     window_mode: str = "80%",
+    source: str | None = None,
+    rotate: int = 0,
+    max_width: int = 1280,
 ) -> None:
     """Run real-time air-writing loop and classify immediately on [R] commit."""
     air_writing.ensure_hand_model()
@@ -176,14 +179,25 @@ def run_realtime_mode(
     )
     detector = vision.HandLandmarker.create_from_options(options)
 
-    cap = cv2.VideoCapture(camera_index)
+    if source is not None:
+        from camera_stream import CameraStream
+
+        cap = CameraStream(
+            source=source,
+            max_width=max_width if max_width > 0 else None,
+            flip_horizontal=False,
+            rotate=rotate,
+        ).start()
+    else:
+        cap = cv2.VideoCapture(camera_index)
     if not cap.isOpened():
-        print("[LỖI] Không thể mở Webcam! Kiểm tra lại kết nối camera.")
+        print("[LỖI] Không thể mở Camera/Stream! Kiểm tra lại kết nối camera.")
         detector.close()
         return
 
-    cap.set(cv2.CAP_PROP_FRAME_WIDTH, 1280)
-    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 720)
+    if source is None:
+        cap.set(cv2.CAP_PROP_FRAME_WIDTH, 1280)
+        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 720)
 
     ret, frame = cap.read()
     if not ret or frame is None:
@@ -380,6 +394,25 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--camera", type=int, default=0, help="Chi so webcam (mac dinh: 0).")
     parser.add_argument(
+        "--source",
+        type=str,
+        default=None,
+        help="URL RTSP hoac duong dan video (vd: rtsp://admin:IFPREC@192.168.1.114:554/ch1/main). Neu bo trong se dung --camera.",
+    )
+    parser.add_argument(
+        "--rotate",
+        type=int,
+        choices=(0, 90, 180, 270),
+        default=0,
+        help="Xoay khung hinh (0, 90, 180, 270) khi dung --source.",
+    )
+    parser.add_argument(
+        "--max-width",
+        type=int,
+        default=1280,
+        help="Chieu rong toi da khi dung --source (0 = giu nguyen, mac dinh: 1280).",
+    )
+    parser.add_argument(
         "--no-save",
         action="store_true",
         help="Khong luu file PNG 28x28 xuong o dia trong che do realtime.",
@@ -421,6 +454,9 @@ def main() -> None:
             camera_index=args.camera,
             save_captured=not args.no_save,
             window_mode=args.window,
+            source=args.source,
+            rotate=args.rotate,
+            max_width=args.max_width,
         )
     elif args.mode == "sequential":
         run_sequential_mode(air_writing=air_writing, classifier=classifier)
