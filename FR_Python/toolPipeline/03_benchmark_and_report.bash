@@ -6,12 +6,15 @@
 # models, and generates a side-by-side `comparison_report.md`.
 #
 # Usage:
-#   ./03_benchmark_and_report.sh baseline    # Evaluate pretrained baseline only
-#   ./03_benchmark_and_report.sh finetuned   # Evaluate fine-tuned weights only
-#   ./03_benchmark_and_report.sh all         # Run both + build comparison_report.md
+#   bash FR_Python/toolPipeline/03_benchmark_and_report.bash baseline    # Evaluate pretrained baseline only
+#   bash FR_Python/toolPipeline/03_benchmark_and_report.bash finetuned   # Evaluate fine-tuned weights only
+#   bash FR_Python/toolPipeline/03_benchmark_and_report.bash all         # Run both + build comparison_report.md
 # ==============================================================================
 
 set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+TOOL_DIR="${SCRIPT_DIR}/../tool"
 
 MODE="${1:-all}"
 PYTHON="${PYTHON:-.venv/bin/python3}"
@@ -31,7 +34,7 @@ run_baseline() {
   echo "======================================================================"
   echo "[Baseline 1/2] Calibrating Thresholds on Validation Set..."
   echo "======================================================================"
-  "$PYTHON" benchmark_pipeline.py \
+  "$PYTHON" "${TOOL_DIR}/benchmark_pipeline.py" \
     --manifest "$VAL_MANIFEST" \
     --mode calibrate \
     --scrfd-onnx "$SCRFD_ONNX" \
@@ -42,7 +45,7 @@ run_baseline() {
   echo "======================================================================"
   echo "[Baseline 2/2] Evaluating Locked Thresholds on Test Set..."
   echo "======================================================================"
-  "$PYTHON" benchmark_pipeline.py \
+  "$PYTHON" "${TOOL_DIR}/benchmark_pipeline.py" \
     --manifest "$TEST_MANIFEST" \
     --mode evaluate \
     --scrfd-onnx "$SCRFD_ONNX" \
@@ -60,7 +63,7 @@ run_finetuned() {
   echo "======================================================================"
   echo "[Fine-Tuned 1/2] Calibrating Thresholds on Validation Set..."
   echo "======================================================================"
-  "$PYTHON" benchmark_pipeline.py \
+  "$PYTHON" "${TOOL_DIR}/benchmark_pipeline.py" \
     --manifest "$VAL_MANIFEST" \
     --mode calibrate \
     --scrfd-onnx "$SCRFD_ONNX" \
@@ -73,7 +76,7 @@ run_finetuned() {
   echo "======================================================================"
   echo "[Fine-Tuned 2/2] Evaluating Locked Thresholds on Test Set..."
   echo "======================================================================"
-  "$PYTHON" benchmark_pipeline.py \
+  "$PYTHON" "${TOOL_DIR}/benchmark_pipeline.py" \
     --manifest "$TEST_MANIFEST" \
     --mode evaluate \
     --load-thresholds ./weights/calibrated_thresholds_finetuned.json \

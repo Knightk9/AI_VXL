@@ -2,15 +2,16 @@
 # ==============================================================================
 # Script 2/3: One-Command Google Colab Fine-Tuning (RepGhostFAS + EdgeFace)
 # ==============================================================================
-# Upload `dataset_for_colab.zip`, `train_repghostfas.py`, `train_edgeface.py`,
-# and this script into your Google Drive folder, then run in a Colab GPU cell:
+# Upload `dataset_for_colab.zip`, `FR_Python/tool/train_repghostfas.py`,
+# `FR_Python/tool/train_edgeface.py`, and this script into your Google Drive folder,
+# then run in a Colab GPU cell:
 #
 #   from google.colab import drive
 #   drive.mount('/content/drive')
-#   !bash /content/drive/MyDrive/HUST/AI_VXL/FacePipeline_Colab/02_colab_finetune.sh
+#   !bash /content/drive/MyDrive/HUST/AI_VXL/FacePipeline_Colab/02_colab_finetune.bash
 #
 # Override Drive folder if needed:
-#   !DRIVE_DIR="/content/drive/MyDrive/FacePipeline_Colab" bash 02_colab_finetune.sh
+#   !DRIVE_DIR="/content/drive/MyDrive/FacePipeline_Colab" bash 02_colab_finetune.bash
 # ==============================================================================
 
 set -euo pipefail
@@ -76,4 +77,4 @@ echo "======================================================================"
 ls -lh "${OUT_WEIGHTS}/repghostfas/" "${OUT_WEIGHTS}/edgeface/"
 echo ""
 echo "[Done] Download 'edgeface_finetuned.{pth,onnx}' and 'repghostfas_finetuned.{pth,onnx}'"
-echo "       into ./weights/ on your laptop, then run: ./03_benchmark_and_report.bash all"
+echo "       into ./weights/ on your laptop, then run: bash FR_Python/toolPipeline/03_benchmark_and_report.bash all"

@@ -30,7 +30,12 @@ import cv2
 import numpy as np
 from scipy.optimize import linear_sum_assignment
 
-# Import core pipeline modules from main.py
+# Ensure FR_Python/main.py is imported instead of repo-root Air-Writing main.py
+_FR_PYTHON_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+if _FR_PYTHON_DIR not in sys.path:
+    sys.path.insert(0, _FR_PYTHON_DIR)
+
+# Import core pipeline modules from FR_Python/main.py
 from main import (
     PipelineConfig,
     SCRFDDetector,

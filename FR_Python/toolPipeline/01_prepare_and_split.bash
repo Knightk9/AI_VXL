@@ -7,16 +7,19 @@
 #
 # Usage:
 #   # Auto split local IDs (25% train / 35% val / 40% test):
-#   ./01_prepare_and_split.sh
+#   bash FR_Python/toolPipeline/01_prepare_and_split.bash
 #
 #   # Open LabelMe to review a specific new person folder (e.g. p03) first:
-#   ./01_prepare_and_split.sh --review p03
+#   bash FR_Python/toolPipeline/01_prepare_and_split.bash --review p03
 #
 #   # Specify exact local IDs for train / val / test:
-#   ./01_prepare_and_split.sh --local-train p01,p02 --local-val p03,p04 --local-test p05,p06
+#   bash FR_Python/toolPipeline/01_prepare_and_split.bash --local-train p01,p02 --local-val p03,p04 --local-test p05,p06
 # ==============================================================================
 
 set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+TOOL_DIR="${SCRIPT_DIR}/../tool"
 
 PYTHON="${PYTHON:-.venv/bin/python3}"
 LABELME="${LABELME:-.venv/bin/labelme}"
@@ -49,7 +52,7 @@ echo "======================================================================"
 echo "[1/3] Auto Pre-Labeling new images in ${ROOT_DIR}/01_local_verified ..."
 echo "      (Existing verified .json files are automatically preserved!)"
 echo "======================================================================"
-"$PYTHON" build_ground_truth.py prelabel --data-dir "${ROOT_DIR}/01_local_verified"
+"$PYTHON" "${TOOL_DIR}/build_ground_truth.py" prelabel --data-dir "${ROOT_DIR}/01_local_verified"
 
 # Optional interactive review in LabelMe
 if [[ -n "$REVIEW_TARGET" ]]; then
@@ -80,7 +83,7 @@ SPLIT_ARGS=(--root "$ROOT_DIR" --local-weight "$LOCAL_WEIGHT")
 [[ -n "$LOCAL_VAL" ]]   && SPLIT_ARGS+=(--local-val "$LOCAL_VAL")
 [[ -n "$LOCAL_TEST" ]]  && SPLIT_ARGS+=(--local-test "$LOCAL_TEST")
 
-"$PYTHON" merge_and_split_dataset.py build-splits "${SPLIT_ARGS[@]}"
+"$PYTHON" "${TOOL_DIR}/merge_and_split_dataset.py" build-splits "${SPLIT_ARGS[@]}"
 
 if [[ "$SKIP_ZIP" == "false" ]]; then
   echo "======================================================================"
@@ -98,5 +101,5 @@ fi
 
 echo ""
 echo "[Done] Ready!"
-echo "  - Run baseline benchmark : ./03_benchmark_and_report.sh baseline"
-echo "  - Or upload dataset_for_colab.zip to Google Drive & run 02_colab_finetune.sh on Colab."
+echo "  - Run baseline benchmark : bash FR_Python/toolPipeline/03_benchmark_and_report.bash baseline"
+echo "  - Or upload dataset_for_colab.zip to Google Drive & run FR_Python/toolPipeline/02_colab_finetune.bash on Colab."
